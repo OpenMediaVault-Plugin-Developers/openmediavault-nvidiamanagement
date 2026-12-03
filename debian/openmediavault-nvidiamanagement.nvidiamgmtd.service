@@ -26,7 +26,9 @@ PrivateTmp=yes
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 ProtectKernelTunables=yes
-ProtectKernelModules=yes
+# Not ProtectKernelModules: it also hides /usr/lib/modules, which the
+# driver checks read. Loading modules is impossible anyway without
+# CAP_SYS_MODULE (the capability set above is empty).
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
