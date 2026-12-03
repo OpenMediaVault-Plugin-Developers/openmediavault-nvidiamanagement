@@ -133,14 +133,16 @@ Same mechanism as openmediavault-qnap: the engine module registers an event in S
 
 | Event | When | Repeat |
 |-|-|-|
-| High temperature | above the card's own slowdown temperature minus a margin (default 5 °C), or above a fixed 85 °C when the card does not report one | once, then again only after it has been back below for 5 min |
+| High temperature | within a margin (default 5 °C) of the card's own temperature limit: newer drivers report the margin to T.Limit directly (`gpu_temp_tlimit`, 53 °C at idle on the test card); older drivers report an absolute slowdown temperature, so the warning is that minus the margin; otherwise a fixed 85 °C | once, then again only after it has been back below for 5 min |
 | Xid error | any Xid in the kernel log; the mail says how serious it is, from NVIDIA's Xid catalogue: 13, 31 and 43 are usually a program's own fault; 48, 62, 63, 64, 79, 92, 95, 119, 120, 140, 143 mean the card needs a reset, a reboot or attention (119 and 120 are GSP errors, relevant with the open kernel modules) | first per code immediately, then at most one mail per code per hour with a count |
 | GPU lost | `nvidia-smi` fails while the module is loaded, or the GPU falls off the bus (Xid 79) | once until it recovers |
 | Driver not built for the running kernel | module missing for `uname -r` | once per boot |
 | Driver not built for an installed kernel | an installed kernel without `nvidia.ko` | once per kernel version, as a warning before the reboot |
 | Version mismatch | loaded module ≠ user-space driver | once per boot |
 
-The thresholds come from the card (`temperature/gpu_temp_slow_threshold` in the XML), not hard-coded, except the fallback.
+The thresholds come from the card, not hard-coded, except the fallback. Built as: driver 620 no longer reports absolute slowdown or shutdown temperatures, only margins relative to T.Limit, so the plugin uses NVIDIA's own margin reading instead of deriving temperatures from it.
+
+Mail path (built): postfix's `sendmail` needs its setgid `postdrop` helper, which the unprivileged daemon cannot run (`NoNewPrivileges`, read-only `/var`), and postfix does not listen on port 25 while OMV email is off. So the daemon writes each message as JSON into `/run/nvidiamgmtd/outbox/`, a `nvidiamgmt-notify.path` unit starts a root oneshot (`nvidiamgmtd send-mail`), and that helper builds the mail itself with fixed headers (`To: root`, a one-line subject) and calls `sendmail -i -- root`. It opens queued files with `O_NOFOLLOW`, accepts only small regular files, and always removes them. Notification state lives in `/var/lib/nvidiamgmtd` (DynamicUser `StateDirectory`) so the restart on every Apply does not mail again.
 
 ## 5. Data model
 
@@ -152,7 +154,7 @@ One non-iterable object at `.//services/nvidiamanagement`. Defaults only in the 
 |-|-|-|-|
 | `enable` | boolean | `true` | Run the monitoring daemon. On by default: a status plugin that shows nothing after install looks broken. It does not change the GPU. |
 | `interval` | integer 5 to 60 | `10` | Seconds between readings. |
-| `tempmargin` | integer 0 to 30 | `5` | Warn this many °C below the card's slowdown temperature. |
+| `tempmargin` | integer 0 to 30 | `5` | Warn this many °C before the card's temperature limit. |
 | `notifytemp` | boolean | `true` | Mail on high temperature. |
 | `notifyxid` | boolean | `true` | Mail on Xid errors. |
 | `notifydriver` | boolean | `true` | Mail on driver and kernel problems. |
@@ -186,7 +188,7 @@ Input rules for every method: params validated against an `rpc.nvidiamanagement.
 | `getSummary` | none | one row per GPU: name, load %, memory used/total, temperature, power, encoder %, decoder %, a one-word state | dashboard table widget |
 | `getGauges` | none | flat values for the first GPU: `load`, `memory` %, `temperature`, `power` %, `encoder`, `decoder` | dashboard gauges; `null` when no reading |
 | `getDetails` | none | rows `{gpu, group, property, value}` | Status tab: identity, versions, clocks, PCIe link (current and capable, shown like the qnap Expansion tab), power and limits, throttle reasons in words, ECC, compute mode, fan |
-| `getProcesses` | none | rows `{gpu, pid, program, type, memory, container, project, runtime}` | Processes tab and widget; program name length-limited |
+| `getProcesses` | none | rows `{gpu, pid, program, container, project, memory}` | Programs tab and widget; program name length-limited |
 | `getHealth` | none | rows `{check, state, detail}` with `state` in ok/warning/error/info | Health tab (section 4.4) |
 | `getEvents` | none | rows `{time, gpu, xid, meaning, text}` | recent Xid errors |
 
@@ -217,8 +219,9 @@ Navigation: **System › NVIDIA GPU** (`system.nvidiamanagement`, icon `mdi:expa
 | Tab | Component | Content |
 |-|-|-|
 | Status | datatable, reload 5 s | GPU, group, property, value. Groups: Card, Driver, Load, Memory, Temperature, Power, Clocks, PCIe link, Video engines, Throttling. Throttle reasons in words ("Idle", "Power limit", "Too hot", "Thermal slowdown (hardware)"). |
-| Processes | datatable, reload 5 s | GPU, program, PID, container (or "Host"), compose project, memory. Empty state: "No program is using the GPU." |
-| Health | datatable, reload 60 s | the checks of 4.4, each with a one-line fix in plain words, plus the recent Xid errors table |
+| Programs | datatable, reload 5 s | program, runs in (container, or "Host" with its service), compose project, GPU memory, GPU, PID |
+| Health | datatable, reload 60 s | the checks of 4.4, each with a coloured state and a one-line fix in plain words |
+| GPU errors | datatable, reload 30 s | recent Xid errors of this boot: time, GPU, number, kind, meaning, kernel message |
 | Notifications | form | interval, the three notification switches, temperature margin with the card's thresholds shown read-only, and a link to System › Notification. |
 | Settings | form | **phase 2** |
 | Containers | datatable + form | **phase 3** |
@@ -227,8 +230,8 @@ Navigation: **System › NVIDIA GPU** (`system.nvidiamanagement`, icon `mdi:expa
 Dashboard widgets (all `permissions.role: [admin]`, IDs new UUIDs that do not clash with nvidiastats):
 
 - **NVIDIA GPU** (datatable): one row per GPU, from `getSummary`.
-- **GPU load**, **GPU memory**, **GPU temperature** (gauges): from `getGauges`, first GPU; label "No reading" when null, like the qnap gauges. The temperature gauge's maximum is the card's shutdown temperature.
-- **GPU processes** (datatable): from `getProcesses`, top rows only.
+- **GPU load**, **GPU memory**, **GPU temperature** (gauges): from `getGauges`, first GPU; label "No reading" when null, like the qnap gauges. Scale 0 to 100 (a widget's scale is fixed in its YAML, so it cannot follow the card's limit).
+- **NVIDIA GPU programs** (datatable): from `getProcesses`.
 
 Untrusted text (process and container names) is shown only in plain `prop` columns, never inside a `cellTemplateConfig` template.
 
@@ -277,7 +280,7 @@ The plugin never installs drivers. The Health tab and a Driver tab explain, in p
 
 ## 10. Honest limits (to say in the README and the UI)
 
-- **No per-container VRAM limits** on GeForce or most workstation cards, as far as is known today. MIG is data-centre only (A100, H100 class; the test card reports MIG N/A). vGPU needs an NVIDIA licence. The Processes tab shows who uses how much; it cannot cap it. The one open door is MPS v3 memory partitioning (next point).
+- **No per-container VRAM limits** on GeForce or most workstation cards, as far as is known today. MIG is data-centre only (A100, H100 class; the test card reports MIG N/A). vGPU needs an NVIDIA licence. The Programs tab shows who uses how much; it cannot cap it. The one open door is MPS v3 memory partitioning (next point).
 - **MPS memory limits**: two kinds exist, and NVIDIA's docs do not say whether either works on GeForce or RTX workstation cards. (1) The older per-client limit (`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`, Volta and newer) counts only CUDA allocations of programs connected to the MPS server. (2) New in CUDA 13.4, **MPS v3 memory partitioning** enforces soft and hard limits per cgroup v2 (the kernel's `dmem` controller on kernel 6.14 and later), set with `nvidia-smi memory-limits` or NVML, and is meant for containers. The test NAS has CUDA 13.5 and kernel 7.0, so this is worth testing: if it works on the RTX 2000 Ada, it would be the first real per-container VRAM cap on a non-data-centre card. Caveats either way: only one user may run an MPS server, NVIDIA recommends `EXCLUSIVE_PROCESS` compute mode with it, and it covers CUDA work, not the video engines. Not offered until tested on the card.
 - **Fan control and overclocking**: the usual tools (`nvidia-settings` with Coolbits) need an X server; a headless NAS has none. NVML has `nvmlDeviceSetFanSpeed_v2` (driver 515 and later, Maxwell and newer, root only), which needs no X server on paper, but NVIDIA does not say it works headless on every card, and there are reports of `nvmlDeviceSetDefaultFanSpeed_v2` not handing control back. Not offered until tested on the card; if it is ever offered, the daemon must restore automatic control when it stops or crashes.
 - **Clock offsets (overclocking)**: out of scope. Locking clocks to a range is different and only offered where the card supports it.
@@ -343,7 +346,7 @@ The test NAS is shared with another session that is migrating it; check its stat
 5. Daemon: main loop, status file, notifications; systemd unit.
 6. Datamodel, confdb create script, salt state.
 7. RPC service and engine module.
-8. Workbench: navigation, tabs page, Status, Processes, Health, Notifications.
+8. Workbench: navigation, tabs page, Status, Programs, Health, GPU errors, Notifications.
 9. Dashboard widgets.
 10. Docs: README with the honest limits, install steps.
 

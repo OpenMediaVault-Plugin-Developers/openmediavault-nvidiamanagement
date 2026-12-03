@@ -1,0 +1,61 @@
+# openmediavault-nvidiamanagement
+
+An [openmediavault](https://www.openmediavault.org/) 8 plugin that shows what your NVIDIA graphics card is doing: how busy it is, how much memory it uses, how hot it runs, which programs and containers are using it, and whether the driver will still work after the next kernel update. It mails you when the card gets too hot, reports an error, or loses its driver.
+
+It works with any NVIDIA card the driver supports, in any box, not only QNAP models.
+
+> **Status:** in development (phase 1: status and visibility). Not in OMV-Extras yet.
+
+## What you get
+
+**System › NVIDIA GPU**, with five tabs:
+
+- **Status**: everything about each card in plain words, refreshed every few seconds: load, memory, temperature and how far it is from the card's limit, power and its limits, clock speeds, PCIe link speed, video encoder and decoder use (NVENC and NVDEC), and why the card is not running at full speed (idle, power limit, too hot).
+- **Programs**: every program using a GPU, how much GPU memory it uses, and the Docker, Podman or Kubernetes container it runs in, with its compose project.
+- **Health**: checks for the driver and kernel, each with what to do. Is the driver loaded? Does it match the installed version after an update? Is it built for the running kernel, and for every other installed kernel (so the GPU does not disappear after a reboot)? Is Secure Boot in the way? Is a conflicting driver loaded?
+- **GPU errors**: errors the driver reported since the last start (Xid errors), with what each one means.
+- **Notifications**: what to mail you about.
+
+**Dashboard widgets**: a summary table, the programs using the GPU, and gauges for load, memory and temperature.
+
+**Notifications** by email (System › Notification), for:
+
+- a card getting close to its temperature limit;
+- GPU errors and a card that stops answering;
+- a driver that is missing for the running kernel or an installed kernel, or does not match after an update.
+
+## Requirements
+
+- openmediavault 8.
+- An NVIDIA card with the NVIDIA driver installed and working (`nvidia-smi` must work). The plugin does not install drivers.
+
+## Install
+
+Until the plugin is in OMV-Extras, install the `.deb` from a shell on the NAS:
+
+```sh
+apt install ./openmediavault-nvidiamanagement_8.0.0_all.deb
+```
+
+Then open **System › NVIDIA GPU**. To get mail, turn on email in **System › Notification › Settings** and tick **NVIDIA GPU** in **System › Notification › Events**.
+
+## What it cannot do
+
+Being honest about the limits of the NVIDIA driver on a NAS without a screen:
+
+- **No per-container GPU memory limits** on GeForce and most workstation cards. NVIDIA only offers that on data-centre cards (MIG) or with a paid vGPU licence. The Programs tab shows who uses how much; it cannot cap it.
+- **No fan control and no overclocking.** NVIDIA's tools for these need a desktop (an X server), which a NAS does not run.
+- **Readings every few seconds** (5 to 60, your choice), so very short spikes in between are not seen.
+- **No history graphs** yet.
+
+Later phases (not built yet) may add the settings the driver allows without a desktop (power limit, persistence mode, compute mode), and help with giving containers a GPU. See [docs/design.md](docs/design.md).
+
+## Security
+
+- Every page and widget is for administrators only.
+- The monitor runs as an unprivileged user with no network access and never changes any GPU setting. It reads the card with `nvidia-smi` and the kernel log through the journal.
+- Program and container names are shown as plain text only.
+
+## Licence
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
