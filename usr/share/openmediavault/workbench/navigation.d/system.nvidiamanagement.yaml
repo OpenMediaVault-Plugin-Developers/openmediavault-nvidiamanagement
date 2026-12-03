@@ -1,0 +1,7 @@
+version: "1.0"
+type: navigation-item
+data:
+  path: "system.nvidiamanagement"
+  text: _("NVIDIA GPU")
+  icon: "mdi:expansion-card"
+  url: "/system/nvidiamanagement"
