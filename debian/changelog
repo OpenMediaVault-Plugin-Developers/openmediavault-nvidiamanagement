@@ -1,0 +1,9 @@
+openmediavault-nvidiamanagement (8.0.0) stable; urgency=low
+
+  * First release: System > NVIDIA GPU shows each card's status, the
+    programs using it and the container each one runs in, and health
+    checks for the driver and kernel. Dashboard widgets for load, memory,
+    temperature and GPU programs. Notifications for high temperature,
+    GPU errors (Xid) and a driver missing for a kernel.
+
+ -- Nader Eloshaiker <1904325+nader-eloshaiker@users.noreply.github.com>  Fri, 04 Dec 2026 12:00:00 +1100

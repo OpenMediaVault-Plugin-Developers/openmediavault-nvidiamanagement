@@ -1,0 +1,4 @@
+# openmediavault loads its salt states from /srv/salt.
+openmediavault-nvidiamanagement: dir-or-file-in-srv *
+# Plugin-Section is read by the openmediavault plugin manager.
+openmediavault-nvidiamanagement: unknown-field Plugin-Section

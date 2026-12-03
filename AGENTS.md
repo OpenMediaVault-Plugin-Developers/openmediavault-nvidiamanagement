@@ -1,0 +1,33 @@
+# AGENTS.md
+
+openmediavault-nvidiamanagement: an OpenMediaVault 8 plugin that shows and manages NVIDIA GPUs: status, GPU processes and the container each belongs to, health checks for the driver and kernel, and notifications. A small Python daemon (`usr/sbin/nvidiamgmtd`) reads `nvidia-smi -q -x` and the kernel log as an unprivileged user and writes `/run/nvidiamgmtd/status.json`; OMV (PHP RPC, salt, YAML workbench) configures it and shows the result. The design, phases and limits are in [docs/design.md](docs/design.md).
+
+## Rules that always apply
+
+1. **No AI attribution anywhere**: no `Co-Authored-By`, session links or "generated with" lines in commits, PRs, code or docs. Commits are signed off (`git commit -s`) by the owner.
+2. **No personal data in the repo**: no IP addresses, host names, GPU serial numbers or UUIDs. Use `NAS_HOST` and "the reference test NAS". Fixtures are sanitised.
+3. **Security from day one**: every RPC method calls `validateMethodContext` with `OMV_ROLE_ADMINISTRATOR`; nothing is `OMV_ROLE_EVERYONE`. OMV's `\OMV\System\Process` joins its arguments into a shell command line without escaping, so every argument goes through `escapeshellarg()`, constants included. No user input reaches a shell or a template unescaped. Process and container names are untrusted text: plain `prop` columns only, never a grid widget or a `template` cell.
+4. **The daemon never changes the GPU** and runs unprivileged (`DynamicUser`). Anything that changes hardware is phase 2, done by engined as root, and needs the owner's OK to test.
+5. **Versions are PEP 440** (`8.0.N`; major = OMV major; no `~`). New config fields need a version bump and a confdb migration. Defaults live only in the datamodel.
+6. **No Linux knowledge needed in the UI**: plain words, clicks not free text.
+7. **The test NAS is shared and may be mid-change**: read its terminal before typing, start read-only, and ask the owner before installing anything or changing its configuration. Never touch the owner's production NAS.
+8. Run `make test` before every build.
+
+## Layout
+
+| Path | What |
+|-|-|
+| `usr/sbin/nvidiamgmtd` | the daemon (`run`, `status`, `sample`, `send-mail`) |
+| `tests/` | unit tests and sanitised `nvidia-smi -q -x` fixtures |
+| `srv/salt/omv/deploy/nvidiamanagement/` | writes `/etc/nvidiamgmtd/nvidiamgmtd.json`, starts/stops the daemon and the mail path unit |
+| `usr/share/openmediavault/` | datamodels, RPC (`NvidiaManagement`), engine module, workbench pages (System › NVIDIA GPU) and dashboard widgets |
+| `debian/` | packaging; units `nvidiamgmtd.service`, `nvidiamgmt-notify.path`/`.service` |
+| `docs/design.md` | the design |
+
+## Commands
+
+```sh
+make test                      # unit tests, no GPU needed
+make docker-deb                # build the .deb in Docker (any OS)
+make deploy NAS=root@NAS_HOST  # install on a test NAS over SSH (owner's OK first)
+```
