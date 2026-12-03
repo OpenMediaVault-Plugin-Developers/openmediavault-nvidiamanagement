@@ -132,5 +132,60 @@ class ParseSyntheticOldDriver(unittest.TestCase):
             nv.parse_smi(b"not xml")
 
 
+ID = "0123456789abcdef" * 4
+
+
+class Containers(unittest.TestCase):
+    def test_docker_systemd_driver(self):
+        self.assertEqual(
+            nv.container_of("0::/system.slice/docker-%s.scope\n" % ID),
+            {"runtime": "docker", "id": ID})
+
+    def test_podman_nested(self):
+        self.assertEqual(
+            nv.container_of("0::/machine.slice/libpod-%s.scope/container\n"
+                            % ID), {"runtime": "podman", "id": ID})
+
+    def test_k3s_systemd_and_cgroupfs(self):
+        self.assertEqual(nv.container_of(
+            "0::/kubepods.slice/kubepods-besteffort.slice/kubepods-"
+            "besteffort-pod1234_5678.slice/cri-containerd-%s.scope\n" % ID),
+            {"runtime": "kubernetes", "id": ID})
+        self.assertEqual(nv.container_of(
+            "0::/kubepods/besteffort/pod0f1e2d3c-aaaa-bbbb-cccc-"
+            "000000000000/%s\n" % ID), {"runtime": "kubernetes", "id": ID})
+
+    def test_docker_cgroupfs_v1(self):
+        text = ("12:cpuset:/docker/%s\n1:name=systemd:/docker/%s\n"
+                % (ID, ID))
+        self.assertEqual(nv.container_of(text),
+                         {"runtime": "docker", "id": ID})
+
+    def test_host_service(self):
+        self.assertEqual(
+            nv.container_of("0::/system.slice/jellyfin.service\n"),
+            {"runtime": "host", "id": "jellyfin.service"})
+        self.assertEqual(nv.container_of("0::/init.scope\n"),
+                         {"runtime": "host", "id": None})
+
+    def test_lookalikes_are_not_containers(self):
+        # Too short, upper case, or not a scope: never a container ID.
+        for text in ("0::/system.slice/docker-%s.scope\n" % ID[:63],
+                     "0::/system.slice/docker-%s.scope\n" % ID.upper(),
+                     "0::/user.slice/docker-%s.scopex\n" % ID,
+                     "garbage", ""):
+            self.assertEqual(nv.container_of(text)["runtime"], "host", text)
+
+    def test_process_container_reads_proc(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "42"))
+            with open(os.path.join(root, "42", "cgroup"), "w") as f:
+                f.write("0::/system.slice/docker-%s.scope\n" % ID)
+            self.assertEqual(nv.process_container(42, root)["id"], ID)
+            self.assertIsNone(nv.process_container(43, root))
+            self.assertIsNone(nv.process_container("../etc", root))
+
+
 if __name__ == "__main__":
     unittest.main()

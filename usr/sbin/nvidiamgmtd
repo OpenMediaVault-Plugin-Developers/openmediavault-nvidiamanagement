@@ -225,6 +225,60 @@ def parse_smi(xml_text):
     }
 
 
+# Container runtimes by their cgroup path. Only the runtime and the hex
+# ID are kept; the web UI turns IDs into names. Order matters: the first
+# match wins.
+_CONTAINER_PATTERNS = [
+    # Docker, systemd cgroup driver: /system.slice/docker-<id>.scope
+    ("docker", re.compile(r"/docker-([0-9a-f]{64})\.scope(?:/|$)")),
+    # Podman (root): /machine.slice/libpod-<id>.scope[/container]
+    ("podman", re.compile(r"/libpod-([0-9a-f]{64})\.scope(?:/|$)")),
+    # containerd under Kubernetes (k3s): .../cri-containerd-<id>.scope
+    ("kubernetes", re.compile(r"/cri-containerd-([0-9a-f]{64})\.scope(?:/|$)")),
+    # Kubernetes, cgroupfs driver: /kubepods/<qos>/pod<uid>/<id>
+    ("kubernetes", re.compile(r"^/kubepods/(?:[a-z]+/)?pod[0-9a-f_-]+/"
+                              r"([0-9a-f]{64})(?:/|$)")),
+    # Docker, cgroupfs driver: /docker/<id>
+    ("docker", re.compile(r"^/docker/([0-9a-f]{64})(?:/|$)")),
+]
+_SERVICE = re.compile(r"/([A-Za-z0-9@:._\\-]{1,200}\.service)(?:/|$)")
+
+
+def container_of(cgroup_text):
+    """{"runtime", "id"} for a process's /proc/<pid>/cgroup contents:
+    runtime is docker, podman or kubernetes with the container ID, or host
+    with the systemd service (id) if there is one."""
+    paths = []
+    for line in (cgroup_text or "").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3:
+            # cgroup v2 ("0::/path") first; v1 lines after it.
+            if parts[0] == "0" and parts[1] == "":
+                paths.insert(0, parts[2])
+            else:
+                paths.append(parts[2])
+    for path in paths:
+        for runtime, pattern in _CONTAINER_PATTERNS:
+            match = pattern.search(path)
+            if match:
+                return {"runtime": runtime, "id": match.group(1)}
+    for path in paths:
+        match = _SERVICE.search(path)
+        if match:
+            return {"runtime": "host", "id": match.group(1)}
+    return {"runtime": "host", "id": None}
+
+
+def process_container(pid, proc_root="/proc"):
+    """container_of() for a running process, or None if it has ended."""
+    try:
+        with open(os.path.join(proc_root, str(int(pid)), "cgroup"),
+                  encoding="utf-8", errors="replace") as f:
+            return container_of(f.read(16384))
+    except (OSError, ValueError):
+        return None
+
+
 def run_smi():
     """(dict, None) from one `nvidia-smi -q -x`, or (None, error text)."""
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
