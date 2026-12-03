@@ -1,6 +1,6 @@
 # openmediavault-nvidiamanagement: design
 
-Status: draft for review, 2026-12-04. No code yet. Repository `omv-plugin-nvidiamanagement`, Debian package `openmediavault-nvidiamanagement`, OMV 8 (Debian 13 trixie).
+Status: approved 2026-12-04; phase 1 built and tested on the reference test NAS. Repository `omv-plugin-nvidiamanagement`, Debian package `openmediavault-nvidiamanagement`, OMV 8 (Debian 13 trixie).
 
 The plugin shows and manages NVIDIA GPUs in openmediavault. Phase 1 is status and visibility; phases 2 to 4 are designed here so phase 1 does not paint us into a corner, but only phase 1 gets built until the owner says otherwise.
 
@@ -185,10 +185,10 @@ Input rules for every method: params validated against an `rpc.nvidiamanagement.
 | `getSettings` | none | the config object | |
 | `setSettings` | `rpc.nvidiamanagement.setsettings` | the config object | marks the module dirty; Apply runs salt |
 | `getGpus` | none | `[{uuid, index, name, busid}]` | for selectors and tab titles |
-| `getSummary` | none | one row per GPU: name, load %, memory used/total, temperature, power, encoder %, decoder %, a one-word state | dashboard table widget |
+| `getOverview` | none | rows `{gpu, reading, label, level, text, warn}`: one bar per reading and GPU (load, memory, temperature as a share of the card's limit, power as a share of its limit, encoder, decoder, fan) | Overview tab and the summary widget, drawn with the workbench's `progressBar` cell; `warn` turns the temperature bar to the warning colour exactly when a notification would be sent |
 | `getGauges` | none | flat values for the first GPU: `load`, `memory` %, `temperature`, `power` %, `encoder`, `decoder` | dashboard gauges; `null` when no reading |
-| `getDetails` | none | rows `{gpu, group, property, value}` | Status tab: identity, versions, clocks, PCIe link (current and capable, shown like the qnap Expansion tab), power and limits, throttle reasons in words, ECC, compute mode, fan |
-| `getProcesses` | none | rows `{gpu, pid, program, container, project, memory}` | Programs tab and widget; program name length-limited |
+| `getDetails` | none | rows `{gpu, group, property, value}` | Details tab: identity, versions, clocks, PCIe link (current and capable, shown like the qnap Expansion tab), power and limits, throttle reasons in words, ECC, compute mode, fan |
+| `getProcesses` | none | rows `{gpu, pid, program, file, container, project, memory}` | Programs tab and widget; program name length-limited |
 | `getHealth` | none | rows `{check, state, detail}` with `state` in ok/warning/error/info | Health tab (section 4.4) |
 | `getEvents` | none | rows `{time, gpu, xid, meaning, text}` | recent Xid errors |
 
@@ -218,7 +218,8 @@ Navigation: **System › NVIDIA GPU** (`system.nvidiamanagement`, icon `mdi:expa
 
 | Tab | Component | Content |
 |-|-|-|
-| Status | datatable, reload 5 s | GPU, group, property, value. Groups: Card, Driver, Load, Memory, Temperature, Power, Clocks, PCIe link, Video engines, Throttling. Throttle reasons in words ("Idle", "Power limit", "Too hot", "Thermal slowdown (hardware)"). |
+| Overview | datatable, reload 5 s | one bar per reading (from `getOverview`). OMV 8 has no page type that shows dashboard widgets, so bars in a datatable are the closest built-in way to a visual page. |
+| Details | datatable, reload 5 s | GPU, group, property, value. Groups: Card, Driver, Load, Memory, Temperature, Power, Clocks, PCIe link, Video engines, Throttling. Throttle reasons in words ("Idle", "Power limit", "Too hot", "Thermal slowdown (hardware)"). |
 | Programs | datatable, reload 5 s | program, runs in (container, or "Host" with its service), compose project, GPU memory, GPU, PID |
 | Health | datatable, reload 60 s | the checks of 4.4, each with a coloured state and a one-line fix in plain words |
 | GPU errors | datatable, reload 30 s | recent Xid errors of this boot: time, GPU, number, kind, meaning, kernel message |
@@ -229,11 +230,11 @@ Navigation: **System › NVIDIA GPU** (`system.nvidiamanagement`, icon `mdi:expa
 
 Dashboard widgets (all `permissions.role: [admin]`, IDs new UUIDs that do not clash with nvidiastats):
 
-- **NVIDIA GPU** (datatable): one row per GPU, from `getSummary`.
+- **NVIDIA GPU** (datatable): the bars of the Overview tab with short labels, from `getOverview`.
 - **GPU load**, **GPU memory**, **GPU temperature** (gauges): from `getGauges`, first GPU; label "No reading" when null, like the qnap gauges. Scale 0 to 100 (a widget's scale is fixed in its YAML, so it cannot follow the card's limit).
-- **NVIDIA GPU programs** (datatable): from `getProcesses`.
+- **NVIDIA GPU programs** (datatable): from `getProcesses`, showing the program file name only (`file`), because the card is narrow.
 
-Untrusted text (process and container names) is shown only in plain `prop` columns, never inside a `cellTemplateConfig` template.
+Untrusted text (process and container names) is shown only in plain `prop` columns, never inside a `cellTemplateConfig` template. The bar texts are built by the RPC from numbers only.
 
 ## 8. Phase 3: containers, and living with openmediavault-compose
 

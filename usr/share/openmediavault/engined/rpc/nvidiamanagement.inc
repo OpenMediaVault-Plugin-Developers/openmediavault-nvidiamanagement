@@ -40,7 +40,6 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 		$this->registerMethod("getSettings");
 		$this->registerMethod("setSettings");
 		$this->registerMethod("getGpus");
-		$this->registerMethod("getSummary");
 		$this->registerMethod("getGauges");
 		$this->registerMethod("getOverview");
 		$this->registerMethod("getDetails");
@@ -98,36 +97,6 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 	}
 
 	/**
-	 * Dashboard table: one row per GPU with short, formatted values.
-	 */
-	public function getSummary($params, $context)
-	{
-		$this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
-		$rows = [];
-		foreach ($this->readStatus()['gpus'] ?? [] as $gpu) {
-			$use = $gpu['utilization'] ?? [];
-			$mem = $gpu['memory'] ?? [];
-			$temp = $gpu['temperature'] ?? [];
-			$power = $gpu['power'] ?? [];
-			$rows[] = [
-				"gpu" => sprintf("%d: %s", $gpu['index'] ?? 0,
-					preg_replace('/^NVIDIA /', "", $gpu['name'] ?? "")),
-				"load" => self::unit($use['gpu'] ?? null, "%"),
-				"memory" => self::memoryText($mem['used'] ?? null,
-					$mem['total'] ?? null),
-				"temperature" => self::unit($temp['gpu'] ?? null, "°C", 0),
-				"power" => self::unit($power['draw'] ?? null, "W", 0),
-				"video" => sprintf("%s / %s",
-					self::unit($use['encoder'] ?? null, "%"),
-					self::unit($use['decoder'] ?? null, "%")),
-				"programs" => count($gpu['processes'] ?? []),
-				"state" => empty($temp['hot']) ? "ok" : "hot"
-			];
-		}
-		return $rows;
-	}
-
-	/**
 	 * Dashboard gauges: flat values of the first GPU, null without one.
 	 */
 	public function getGauges($params, $context)
@@ -154,11 +123,13 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 	}
 
 	/**
-	 * Overview tab: one row per reading and GPU, drawn as a bar:
-	 * {gpu, reading, level (0-100), text, warn}. warn is the level at
-	 * which the bar turns to the warning colour, 0 for never. The bar text
-	 * goes through the workbench template engine, which escapes it, so it
-	 * holds no apostrophes or other characters that would show as entities.
+	 * Overview tab and summary widget: one row per reading and GPU, drawn
+	 * as a bar: {gpu, reading, label, level (0-100), text, warn}. label is
+	 * a short name of the reading for the narrow widget, with the GPU in
+	 * front when there is more than one. warn is the level at which the
+	 * bar turns to the warning colour, 0 for never. The bar text goes
+	 * through the workbench template engine, which escapes it, so it holds
+	 * no apostrophes or other characters that would show as entities.
 	 */
 	public function getOverview($params, $context)
 	{
@@ -167,16 +138,19 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 		$rows = [];
 		if (empty($status['gpus'])) {
 			return [["gpu" => "", "reading" => gettext("Monitoring"),
-				"level" => 0, "text" => $this->problemText($status),
+				"label" => gettext("Monitoring"), "level" => 0, "text" => $this->problemText($status),
 				"warn" => 0]];
 		}
 		$noReading = gettext("No reading");
+		$several = count($status['gpus']) > 1;
 		foreach ($status['gpus'] as $gpu) {
 			$label = sprintf(gettext("GPU %d"), $gpu['index'] ?? 0);
-			$add = function($reading, $level, $text, $warn = 0)
-					use (&$rows, $label, $noReading) {
+			$add = function($reading, $level, $text, $warn = 0, $short = null)
+					use (&$rows, $label, $noReading, $several) {
 				$known = is_numeric($level);
+				$short = $short ?? $reading;
 				$rows[] = ["gpu" => $label, "reading" => $reading,
+					"label" => $several ? "{$label}: {$short}" : $short,
 					"level" => $known ? max(0, min(100, round($level, 1))) : 0,
 					"text" => ($known && $text !== "") ? $text : $noReading,
 					"warn" => $warn];
@@ -203,9 +177,9 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 						self::unit($power['limit'], "W", 0)) :
 					self::unit($power['draw'] ?? null, "W", 0));
 			$add(gettext("Video encoder (NVENC)"), $use['encoder'] ?? null,
-				self::unit($use['encoder'] ?? null, "%"));
+				self::unit($use['encoder'] ?? null, "%"), 0, gettext("Encoder"));
 			$add(gettext("Video decoder (NVDEC)"), $use['decoder'] ?? null,
-				self::unit($use['decoder'] ?? null, "%"));
+				self::unit($use['decoder'] ?? null, "%"), 0, gettext("Decoder"));
 			if (is_numeric($gpu['fan'] ?? null)) {
 				$add(gettext("Fan"), $gpu['fan'], self::unit($gpu['fan'], "%"));
 			}
@@ -229,14 +203,14 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 		case "limit":
 			if (is_numeric($temp['limit_margin'] ?? null)) {
 				return [self::percent($now, $now + $temp['limit_margin']),
-					sprintf(gettext("%s, %s °C below the limit of the card"),
+					sprintf(gettext("%s, %s °C to the limit"),
 						$nowText, round($temp['limit_margin']))];
 			}
 			break;
 		case "slowdown":
 			if (is_numeric($temp['slowdown'] ?? null)) {
 				return [self::percent($now, $temp['slowdown']),
-					sprintf(gettext("%s, the card slows down at %s °C"),
+					sprintf(gettext("%s, slows down at %s °C"),
 						$nowText, $temp['slowdown'])];
 			}
 			break;
@@ -429,6 +403,7 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 					"gpu" => sprintf(gettext("GPU %d"), $gpu['index'] ?? 0),
 					"pid" => (int)($process['pid'] ?? 0),
 					"program" => (string)($process['name'] ?? ""),
+					"file" => basename((string)($process['name'] ?? "")),
 					"container" => $where,
 					"project" => $known['project'] ?? "",
 					"memory" => self::mib($process['memory'] ?? null) ?:

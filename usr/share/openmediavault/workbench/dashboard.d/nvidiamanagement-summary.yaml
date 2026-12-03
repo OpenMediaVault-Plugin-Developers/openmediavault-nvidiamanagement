@@ -4,33 +4,28 @@ data:
   id: f34610cf-74ad-4bea-8acc-edffa233310c
   type: datatable
   title: _("NVIDIA GPU")
-  description: _("Displays load, memory, temperature and power of each NVIDIA GPU.")
+  description: _("Displays load, memory, temperature, power and video engines of each NVIDIA GPU as bars.")
   reloadPeriod: 10000
   permissions:
     role:
       - admin
   datatable:
     columns:
-      - name: _("GPU")
-        prop: gpu
+      - name: _("Reading")
+        prop: label
+        sortable: false
         flexGrow: 2
-      - name: _("Load")
-        prop: load
-        flexGrow: 1
-      - name: _("Memory")
-        prop: memory
-        flexGrow: 2
-      - name: _("Temp.")
-        prop: temperature
-        flexGrow: 1
-      - name: _("Power")
-        prop: power
-        flexGrow: 1
-      - name: _("Programs")
-        prop: programs
-        flexGrow: 1
+      - name: _("Level")
+        prop: level
+        sortable: false
+        flexGrow: 4
+        cellTemplateName: progressBar
+        cellTemplateConfig:
+          text: "{{ text }}"
+          warningThreshold: "{{ warn }}"
+    sorters: []
     store:
       proxy:
         service: NvidiaManagement
         get:
-          method: getSummary
+          method: getOverview

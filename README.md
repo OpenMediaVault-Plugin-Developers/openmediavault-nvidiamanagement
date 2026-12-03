@@ -17,7 +17,7 @@ It works with any NVIDIA card the driver supports, in any box, not only QNAP mod
 - **GPU errors**: errors the driver reported since the last start (Xid errors), with what each one means.
 - **Notifications**: what to mail you about.
 
-**Dashboard widgets**: a summary table, the programs using the GPU, and gauges for load, memory and temperature.
+**Dashboard widgets**: the same bars as the Overview tab, the programs using the GPU, and gauges for load, memory and temperature.
 
 **Notifications** by email (System › Notification), for:
 

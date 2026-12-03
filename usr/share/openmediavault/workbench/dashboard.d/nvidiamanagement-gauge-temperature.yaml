@@ -24,4 +24,4 @@ data:
     dataConfig:
       - label: _("Temperature")
         prop: temperature
-        backgroundColor: "#ff9500"
+        backgroundColor: "#4cd964"

@@ -13,12 +13,12 @@ data:
   datatable:
     columns:
       - name: _("Program")
-        prop: program
+        prop: file
         flexGrow: 2
       - name: _("Runs in")
         prop: container
         flexGrow: 2
-      - name: _("GPU memory")
+      - name: _("Memory")
         prop: memory
         flexGrow: 1
     store:
