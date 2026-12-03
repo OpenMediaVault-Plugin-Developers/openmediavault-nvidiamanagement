@@ -24,18 +24,50 @@ and never changes the GPU.
     nvidiamgmtd run          the daemon (systemd runs it)
     nvidiamgmtd status       print the last status.json
     nvidiamgmtd sample       take one reading now and print it
+    nvidiamgmtd send-mail    mail queued notifications (root, from a
+                             systemd path unit)
+
+Mail goes through a root helper because the daemon cannot run postfix's
+setgid postdrop: the daemon writes each message as JSON into its outbox,
+and `send-mail` builds the mail itself with fixed headers.
 """
 
 import argparse
+import collections
+import email.message
 import json
 import logging
 import os
 import re
+import signal
+import socket
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import xml.etree.ElementTree as ET
 
+CONFIG_FILE = "/etc/nvidiamgmtd/nvidiamgmtd.json"
+RUN_DIR = "/run/nvidiamgmtd"
+STATUS_FILE = os.path.join(RUN_DIR, "status.json")
+OUTBOX_DIR = os.path.join(RUN_DIR, "outbox")
+STATE_FILE = "/var/lib/nvidiamgmtd/state.json"
+DRIVER_PROC = "/proc/driver/nvidia/version"
+BOOT_ID = "/proc/sys/kernel/random/boot_id"
+JOURNALCTL = "/usr/bin/journalctl"
+SENDMAIL = "/usr/sbin/sendmail"
 NVIDIA_SMI = "/usr/bin/nvidia-smi"
+STATUS_VERSION = 1
+CHECK_SECONDS = 600
+MAX_XIDS = 50
+XID_REPEAT_SECONDS = 3600
+COOL_SECONDS = 300
+FALLBACK_HOT = 85
+MAX_MAIL_FILE = 65536
+DEFAULTS = {"interval": 10, "tempmargin": 5, "notify": False,
+            "notifytemp": True, "notifyxid": True, "notifydriver": True}
 SMI_TIMEOUT = 10
 SMI_MAX_OUTPUT = 4 * 2 ** 20
 MAX_TEXT = 200
@@ -500,18 +532,487 @@ def run_smi():
         return None, clean_text(str(e))
 
 
+def load_config(path=CONFIG_FILE):
+    """The daemon's settings (written by salt), checked and clamped; the
+    defaults if the file is missing or broken."""
+    config = dict(DEFAULTS)
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    for key, low, high in (("interval", 5, 60), ("tempmargin", 0, 30)):
+        value = raw.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            config[key] = min(max(value, low), high)
+    for key in ("notify", "notifytemp", "notifyxid", "notifydriver"):
+        if isinstance(raw.get(key), bool):
+            config[key] = raw[key]
+    return config
+
+
+def temperature_state(temperature, margin):
+    """Adds "hot", "rule" and "warn_at" to a GPU's temperatures. Newer
+    drivers report how far the GPU is below its own limit (T.Limit): warn
+    `margin` degrees before it. Older drivers report an absolute slowdown
+    temperature instead; without either, warn at a fixed 85 C."""
+    t = dict(temperature)
+    gpu = t.get("gpu")
+    if t.get("limit_margin") is not None:
+        t.update(rule="limit", warn_at=None,
+                 hot=t["limit_margin"] <= margin)
+    elif t.get("slowdown") is not None:
+        t.update(rule="slowdown", warn_at=t["slowdown"] - margin,
+                 hot=gpu is not None and gpu >= t["slowdown"] - margin)
+    else:
+        t.update(rule="fixed", warn_at=FALLBACK_HOT,
+                 hot=gpu is not None and gpu >= FALLBACK_HOT)
+    return t
+
+
+def collect(config, proc_root="/proc"):
+    """One reading: the status.json contents without checks and Xids."""
+    status = {"version": STATUS_VERSION, "timestamp": int(time.time()),
+              "interval": config["interval"], "driver": None, "cuda": None,
+              "gpus": [], "error": None, "error_text": None}
+    if not os.path.exists(DRIVER_PROC):
+        # Do not run nvidia-smi: it would try to load the driver.
+        status["error"] = "not_loaded"
+        return status
+    data, error = run_smi()
+    if error:
+        status.update(error="smi_failed", error_text=error)
+        return status
+    status.update(driver=data["driver"], cuda=data["cuda"])
+    for gpu in data["gpus"]:
+        gpu["temperature"] = temperature_state(gpu["temperature"],
+                                               config["tempmargin"])
+        for process in gpu["processes"]:
+            process["container"] = process_container(process["pid"],
+                                                     proc_root)
+        status["gpus"].append(gpu)
+    return status
+
+
+def extra_checks(status):
+    """Checks that need a reading: GPU reachable, persistence mode."""
+    checks = []
+    if status["error"] == "smi_failed":
+        checks.append({"id": "gpu_reachable", "state": "error",
+                       "data": {"text": status["error_text"]}})
+    elif status["gpus"]:
+        off = [g["index"] for g in status["gpus"]
+               if g.get("persistence") == "Disabled"]
+        checks.append({"id": "persistence",
+                       "state": "warning" if off else "ok",
+                       "data": {"gpus": off}})
+    return checks
+
+
+def name_xid_gpus(xids, gpus):
+    """Fills in the GPU UUID of Xids whose "GPU at" line was not seen."""
+    by_bus = {bus_key(g.get("bus_id")): g.get("uuid") for g in gpus}
+    for event in xids:
+        if not event.get("uuid"):
+            event["uuid"] = by_bus.get(event["bus"])
+    return xids
+
+
+def boot_id():
+    return (_read(BOOT_ID, 64) or "").strip()
+
+
+def write_json_atomic(path, data, mode=0o600):
+    """Write `data` to `path` through a private temporary file in the same
+    directory and a rename, so readers never see half a file."""
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), mode)
+            json.dump(data, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class XidFollower(threading.Thread):
+    """Follows this boot's kernel log through journalctl and keeps the
+    recent Xid errors. `take_new()` returns events not handed out yet."""
+
+    def __init__(self, stop):
+        super().__init__(name="xid", daemon=True)
+        self.stop_event = stop
+        self.lock = threading.Lock()
+        self.events = collections.deque(maxlen=MAX_XIDS)
+        self.new = []
+        self.bus_uuid = {}
+        self.proc = None
+
+    def handle(self, raw):
+        if len(raw) > MAX_MAIL_FILE:
+            return
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(entry, dict):
+            return
+        message = entry.get("MESSAGE")
+        if isinstance(message, list):   # not valid UTF-8
+            message = bytes(b & 0xff for b in message[:4096]
+                            if isinstance(b, int)).decode("utf-8", "replace")
+        if not isinstance(message, str) or "NVRM" not in message:
+            return
+        gpu_at = parse_gpu_at(message)
+        if gpu_at:
+            self.bus_uuid[gpu_at[0]] = gpu_at[1]
+            return
+        xid = parse_xid(message)
+        if not xid:
+            return
+        try:
+            time_us = int(entry.get("__REALTIME_TIMESTAMP", "0"))
+        except ValueError:
+            time_us = 0
+        severity, meaning = xid_info(xid["xid"])
+        xid.update(time=time_us // 1000000, time_us=time_us,
+                   uuid=self.bus_uuid.get(xid["bus"]),
+                   severity=severity, meaning=meaning)
+        with self.lock:
+            self.events.append(xid)
+            self.new.append(xid)
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                self.proc = subprocess.Popen(
+                    [JOURNALCTL, "--dmesg", "--boot", "--follow",
+                     "--output=json", "--lines=all", "--no-pager"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env={"PATH": "/usr/bin:/bin", "LC_ALL": "C",
+                         "SYSTEMD_COLORS": "0"})
+                for raw in self.proc.stdout:
+                    if self.stop_event.is_set():
+                        break
+                    self.handle(raw)
+            except OSError as e:
+                log.warning("Cannot read the kernel log: %s", e)
+            finally:
+                self.terminate()
+            self.stop_event.wait(30)
+
+    def terminate(self):
+        proc = self.proc
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def take_new(self):
+        with self.lock:
+            new, self.new = self.new, []
+        return new
+
+    def recent(self):
+        with self.lock:
+            return [{k: v for k, v in e.items() if k != "time_us"}
+                    for e in self.events]
+
+
+class Notifier:
+    """Decides what to mail. The state lives in STATE_FILE so that a
+    restart (every Apply restarts the daemon) does not mail again:
+
+    - a GPU too hot: once, and again only after it was cool for 5 min;
+    - the GPU lost: once until it is back;
+    - a driver problem: once per boot;
+    - a kernel without the NVIDIA module: once per kernel version;
+    - Xid errors: the first of a number at once, then at most one mail per
+      number per hour, with a count.
+
+    Mail is queued only if notifications are on (OMV email and the
+    event); the state is kept either way, so turning them on later does
+    not send old news."""
+
+    def __init__(self, config, state, boot, now_us, outbox=OUTBOX_DIR):
+        self.config = config
+        self.outbox = outbox
+        self.counter = 0
+        fresh = not state
+        if state.get("boot_id") != boot:
+            # New boot: per-boot problems may be mailed again, and Xids of
+            # this boot before the daemon started are news (unless this is
+            # the first run ever).
+            state = {"kernels_warned": state.get("kernels_warned", []),
+                     "xid_seen_until_us": now_us if fresh else 0}
+        state["boot_id"] = boot
+        state.setdefault("active", [])
+        state.setdefault("cool_since", {})
+        state.setdefault("xid_last_sent", {})
+        state.setdefault("xid_pending", {})
+        state.setdefault("kernels_warned", [])
+        state.setdefault("xid_seen_until_us", now_us)
+        self.state = state
+
+    def allowed(self, kind):
+        return self.config["notify"] and self.config.get("notify" + kind,
+                                                          True)
+
+    def queue(self, kind, subject, body):
+        if not self.allowed(kind):
+            return
+        self.counter += 1
+        os.makedirs(self.outbox, mode=0o700, exist_ok=True)
+        name = "%d-%d.json" % (time.time_ns(), self.counter)
+        write_json_atomic(os.path.join(self.outbox, name),
+                          {"subject": subject, "body": body})
+
+    def _condition(self, key, kind, active, subject, body, cleared=None,
+                   hold=0, now=0):
+        """Mail when `key` becomes active; with `cleared`, also when it
+        has been inactive for `hold` seconds."""
+        was = key in self.state["active"]
+        if active:
+            self.state["cool_since"].pop(key, None)
+            if not was:
+                self.state["active"].append(key)
+                self.queue(kind, subject, body)
+        elif was:
+            since = self.state["cool_since"].setdefault(key, now)
+            if now - since >= hold:
+                self.state["active"].remove(key)
+                self.state["cool_since"].pop(key, None)
+                if cleared:
+                    self.queue(kind, cleared[0], cleared[1])
+
+    def update(self, status, checks, xids, now):
+        for gpu in status["gpus"]:
+            t = gpu["temperature"]
+            name = "GPU %d (%s)" % (gpu["index"], gpu.get("name") or "")
+            if t["rule"] == "limit":
+                detail = "%s is at %s C, %s C below its temperature limit." % (
+                    name, t["gpu"], t["limit_margin"])
+            else:
+                detail = "%s is at %s C; the warning is set at %s C." % (
+                    name, t["gpu"], t["warn_at"])
+            self._condition(
+                "hot:%s" % gpu.get("uuid"), "temp", t["hot"],
+                "NVIDIA GPU too hot: %s" % name,
+                detail + " Check the case fans and airflow, and what is "
+                "running on the GPU (System > NVIDIA GPU > Programs).",
+                ("NVIDIA GPU temperature back to normal: %s" % name,
+                 "%s is at %s C." % (name, t["gpu"])),
+                hold=COOL_SECONDS, now=now)
+        lost = status["error"] == "smi_failed"
+        self._condition(
+            "lost", "xid", lost, "NVIDIA GPU not responding",
+            "The NVIDIA driver is loaded but the GPU does not answer: %s"
+            % (status["error_text"] or ""),
+            ("NVIDIA GPU responding again", "The GPU answers again."),
+            now=now)
+        for check in checks:
+            cid = check["id"]
+            if cid in ("driver_loaded", "running_kernel", "version_match"):
+                self._condition("driver:" + cid, "driver",
+                                check["state"] == "error",
+                                *self._driver_text(check), now=now)
+            elif cid == "other_kernels":
+                for kernel in check["data"]["missing"]:
+                    if kernel in self.state["kernels_warned"]:
+                        continue
+                    self.state["kernels_warned"].append(kernel)
+                    headers = kernel in check["data"]["headers_missing"]
+                    self.queue(
+                        "driver", "NVIDIA driver missing for kernel %s"
+                        % kernel,
+                        "Kernel %s is installed but has no NVIDIA driver "
+                        "module%s. If the NAS restarts into it, the GPU will "
+                        "not work. See System > NVIDIA GPU > Health."
+                        % (kernel, " and no kernel headers to build one"
+                           if headers else ""))
+        self.state["kernels_warned"] = self.state["kernels_warned"][-50:]
+        self._xids(xids, now)
+
+    @staticmethod
+    def _driver_text(check):
+        data = check["data"]
+        texts = {
+            "driver_loaded": ("NVIDIA driver not loaded",
+                              "The NVIDIA kernel module is not loaded, so "
+                              "the GPU cannot be used."),
+            "running_kernel": ("NVIDIA driver not built for kernel %s"
+                               % data.get("kernel"),
+                               "The running kernel %s has no NVIDIA driver "
+                               "module. This usually follows a kernel update "
+                               "without matching kernel headers."
+                               % data.get("kernel")),
+            "version_match": ("NVIDIA driver version mismatch",
+                              "The loaded kernel module is %s but the "
+                              "installed driver is %s. Restart the NAS to "
+                              "finish the driver update."
+                              % (data.get("module"), data.get("library"))),
+        }
+        subject, body = texts[check["id"]]
+        return subject, body + " See System > NVIDIA GPU > Health."
+
+    def _xids(self, xids, now):
+        last = self.state["xid_last_sent"]
+        pending = self.state["xid_pending"]
+        latest = {}
+        for event in xids:
+            if event["time_us"] <= self.state["xid_seen_until_us"]:
+                continue
+            self.state["xid_seen_until_us"] = event["time_us"]
+            code = str(event["xid"])
+            pending[code] = pending.get(code, 0) + 1
+            latest[code] = event
+        for code in list(pending):
+            if code in last and now - last[code] < XID_REPEAT_SECONDS:
+                continue
+            count = pending.pop(code)
+            last[code] = now
+            event = latest.get(code)
+            severity, meaning = xid_info(int(code))
+            self.queue(
+                "xid", "NVIDIA GPU error: Xid %s%s" % (
+                    code, " (%d times)" % count if count > 1 else ""),
+                "%s\n\n%s%s\nSee System > NVIDIA GPU > Health for the "
+                "list of recent errors." % (
+                    meaning, "This is usually a problem in the program, not "
+                    "the card.\n" if severity == "program" else "",
+                    "Last message: %s\n" % event["text"] if event else ""))
+
+
+def load_state(path=STATE_FILE):
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def run(config_path=CONFIG_FILE):
+    config = load_config(config_path)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    follower = XidFollower(stop)
+    follower.start()
+    notifier = Notifier(config, load_state(), boot_id(),
+                        time.time_ns() // 1000)
+    kernel = os.uname().release
+    checks, checked, last_error = [], 0, "unset"
+    log.info("Watching NVIDIA GPUs every %d s", config["interval"])
+    while not stop.is_set():
+        now = time.time()
+        status = collect(config)
+        if now - checked >= CHECK_SECONDS or status["error"] != last_error:
+            checks = driver_checks(kernel, "/", smi_driver=status["driver"])
+            checked, last_error = now, status["error"]
+        status["checks"] = checks + extra_checks(status)
+        status["xids"] = name_xid_gpus(follower.recent(), status["gpus"])
+        try:
+            notifier.update(status, status["checks"], follower.take_new(),
+                            now)
+        except OSError as e:
+            log.warning("Cannot queue a notification: %s", e)
+        try:
+            write_json_atomic(STATUS_FILE, status)
+            write_json_atomic(STATE_FILE, notifier.state)
+        except OSError as e:
+            log.warning("Cannot write the status: %s", e)
+        stop.wait(config["interval"])
+    follower.terminate()
+    return 0
+
+
+def send_mail(outbox=OUTBOX_DIR, config_path=CONFIG_FILE, sendmail=SENDMAIL):
+    """Root side of the mail path: build each queued message with fixed
+    headers (To: root, no other header from the file) and hand it to
+    sendmail. Files are opened without following links, must be small
+    regular files, and are always removed."""
+    config = load_config(config_path)
+    try:
+        names = sorted(os.listdir(outbox))
+    except FileNotFoundError:
+        return 0
+    host = clean_text(socket.gethostname(), 64)
+    for name in names:
+        if not re.fullmatch(r"\d{1,20}-\d{1,9}\.json", name):
+            continue
+        path = os.path.join(outbox, name)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                info = os.fstat(f.fileno())
+                data = (f.read(MAX_MAIL_FILE + 1)
+                        if stat.S_ISREG(info.st_mode) else b"")
+            message = json.loads(data) if 0 < len(data) <= MAX_MAIL_FILE \
+                else None
+        except (OSError, ValueError):
+            message = None
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if not config["notify"] or not isinstance(message, dict):
+            continue
+        subject = clean_text(message.get("subject"), 150)
+        body = message.get("body")
+        if not subject or not isinstance(body, str):
+            continue
+        body = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", body)[:20000]
+        mail = email.message.EmailMessage()
+        mail["To"] = "root"
+        mail["Subject"] = "[%s] %s" % (host, subject)
+        mail.set_content(body + "\n\n-- \nopenmediavault-nvidiamanagement\n")
+        try:
+            subprocess.run([sendmail, "-i", "--", "root"],
+                           input=mail.as_bytes(), capture_output=True,
+                           timeout=60, check=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            log.warning("Cannot send a notification: %s", e)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="nvidiamgmtd")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("run", help="run the daemon")
+    sub.add_parser("status", help="print the last status as JSON")
     sub.add_parser("sample", help="take one reading and print it as JSON")
+    sub.add_parser("send-mail", help="mail queued notifications (root)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if args.command == "sample":
-        data, error = run_smi()
-        json.dump(data if data else {"error": error}, sys.stdout, indent=1)
-        print()
-        return 0 if data else 1
-    return 2
+    if args.command == "run":
+        return run()
+    if args.command == "send-mail":
+        return send_mail()
+    if args.command == "status":
+        try:
+            with open(STATUS_FILE, encoding="utf-8") as f:
+                sys.stdout.write(f.read() + "\n")
+            return 0
+        except OSError as e:
+            print("No status: %s" % e, file=sys.stderr)
+            return 1
+    status = collect(load_config())
+    json.dump(status, sys.stdout, indent=1)
+    print()
+    return 0 if not status["error"] else 1
 
 
 if __name__ == "__main__":

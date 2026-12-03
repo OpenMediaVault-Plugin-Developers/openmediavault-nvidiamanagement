@@ -317,5 +317,260 @@ class DriverChecks(unittest.TestCase):
         self.assertTrue(nv.has_nvidia_module(self.root, self.RUNNING))
 
 
+class Config(unittest.TestCase):
+    def test_defaults_and_clamping(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            f.write('{"interval": 1, "tempmargin": 99, "notify": "yes", '
+                    '"notifyxid": false, "interval2": 3}')
+            f.flush()
+            config = nv.load_config(f.name)
+        self.assertEqual(config["interval"], 5)
+        self.assertEqual(config["tempmargin"], 30)
+        self.assertFalse(config["notify"])      # not a boolean: default
+        self.assertFalse(config["notifyxid"])
+        self.assertNotIn("interval2", config)
+        self.assertEqual(nv.load_config("/nonexistent"), nv.DEFAULTS)
+
+
+class Temperature(unittest.TestCase):
+    def test_limit_rule(self):
+        t = nv.temperature_state({"gpu": 90, "limit_margin": 4,
+                                  "slowdown": None}, 5)
+        self.assertEqual((t["rule"], t["hot"]), ("limit", True))
+        t = nv.temperature_state({"gpu": 43, "limit_margin": 53}, 5)
+        self.assertFalse(t["hot"])
+
+    def test_slowdown_rule(self):
+        t = nv.temperature_state({"gpu": 90, "limit_margin": None,
+                                  "slowdown": 95}, 5)
+        self.assertEqual((t["rule"], t["warn_at"], t["hot"]),
+                         ("slowdown", 90, True))
+
+    def test_fixed_rule(self):
+        t = nv.temperature_state({"gpu": 84, "limit_margin": None,
+                                  "slowdown": None}, 5)
+        self.assertEqual((t["rule"], t["warn_at"], t["hot"]),
+                         ("fixed", 85, False))
+        self.assertFalse(nv.temperature_state({"gpu": None}, 5)["hot"])
+
+
+class FollowerParsing(unittest.TestCase):
+    def setUp(self):
+        import threading
+        self.f = nv.XidFollower(threading.Event())
+
+    def entry(self, message, ts=1000000):
+        import json
+        return json.dumps({"MESSAGE": message,
+                           "__REALTIME_TIMESTAMP": str(ts)}).encode()
+
+    def test_gpu_at_then_xid(self):
+        self.f.handle(self.entry("NVRM: GPU at PCI:0000:0f:00: "
+                                 "GPU-00000000-1111-2222-3333-444444444444"))
+        self.f.handle(self.entry("NVRM: Xid (PCI:0000:0f:00): 79, GPU has "
+                                 "fallen off the bus.", 5000000))
+        self.f.handle(self.entry("usb 1-1: new device"))
+        new = self.f.take_new()
+        self.assertEqual(len(new), 1)
+        self.assertEqual(new[0]["uuid"],
+                         "GPU-00000000-1111-2222-3333-444444444444")
+        self.assertEqual((new[0]["time"], new[0]["severity"]),
+                         (5, "attention"))
+        self.assertEqual(self.f.take_new(), [])
+        self.assertNotIn("time_us", self.f.recent()[0])
+
+    def test_binary_message_and_garbage(self):
+        message = list(b"NVRM: Xid (0000:01:00): 13, bad \xff name")
+        self.f.handle(self.entry(message))
+        self.f.handle(b"not json")
+        self.f.handle(b"[1, 2]")
+        self.assertEqual([e["xid"] for e in self.f.take_new()], [13])
+
+    def test_name_from_smi_bus(self):
+        xids = nv.name_xid_gpus([{"bus": "0:0f:00", "uuid": None}],
+                                [{"bus_id": "00000000:0F:00.0",
+                                  "uuid": "GPU-x"}])
+        self.assertEqual(xids[0]["uuid"], "GPU-x")
+
+
+class NotifierRules(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.outbox = os.path.join(self._tmp.name, "outbox")
+        self.config = dict(nv.DEFAULTS, notify=True)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def notifier(self, state=None, boot="boot-1", now_us=0):
+        return nv.Notifier(self.config, state if state is not None else {},
+                           boot, now_us, outbox=self.outbox)
+
+    def mails(self):
+        import json
+        if not os.path.isdir(self.outbox):
+            return []
+        result = []
+        for name in sorted(os.listdir(self.outbox)):
+            with open(os.path.join(self.outbox, name)) as f:
+                result.append(json.load(f)["subject"])
+            os.unlink(os.path.join(self.outbox, name))
+        return result
+
+    @staticmethod
+    def status(temp=40, margin=50, error=None):
+        gpu = {"index": 0, "name": "Test GPU", "uuid": "GPU-1",
+               "temperature": nv.temperature_state(
+                   {"gpu": temp, "limit_margin": margin}, 5)}
+        return {"gpus": [] if error else [gpu], "error": error,
+                "error_text": "gone" if error else None}
+
+    def test_hot_once_then_cool_after_hold(self):
+        n = self.notifier()
+        n.update(self.status(92, 3), [], [], 100)
+        n.update(self.status(93, 2), [], [], 110)
+        self.assertEqual(len(self.mails()), 1)
+        n.update(self.status(60, 30), [], [], 200)
+        n.update(self.status(92, 3), [], [], 250)   # back before 5 min
+        self.assertEqual(self.mails(), [])
+        n.update(self.status(60, 30), [], [], 300)
+        n.update(self.status(60, 30), [], [], 300 + nv.COOL_SECONDS)
+        self.assertEqual(len(self.mails()), 1)      # back to normal
+
+    def test_restart_does_not_mail_again(self):
+        n = self.notifier()
+        n.update(self.status(92, 3), [], [], 100)
+        self.assertEqual(len(self.mails()), 1)
+        n2 = self.notifier(state=n.state)
+        n2.update(self.status(92, 3), [], [], 120)
+        self.assertEqual(self.mails(), [])
+
+    def test_driver_problem_once_per_boot(self):
+        check = [{"id": "running_kernel", "state": "error",
+                  "data": {"kernel": "7.1.0-1-pve"}}]
+        n = self.notifier()
+        n.update(self.status(), check, [], 1)
+        n.update(self.status(), check, [], 2)
+        self.assertEqual(len(self.mails()), 1)
+        n2 = self.notifier(state=n.state, boot="boot-2")
+        n2.update(self.status(), check, [], 3)
+        self.assertEqual(len(self.mails()), 1)
+
+    def test_missing_kernel_once_ever(self):
+        check = [{"id": "other_kernels", "state": "warning",
+                  "data": {"kernels": ["7.1.0-1-pve"],
+                           "missing": ["7.1.0-1-pve"],
+                           "headers_missing": ["7.1.0-1-pve"]}}]
+        n = self.notifier()
+        n.update(self.status(), check, [], 1)
+        self.assertEqual(self.mails(),
+                         ["NVIDIA driver missing for kernel 7.1.0-1-pve"])
+        n2 = self.notifier(state=n.state, boot="boot-2")
+        n2.update(self.status(), check, [], 2)
+        self.assertEqual(self.mails(), [])
+
+    def xid(self, code, time_us):
+        return {"xid": code, "time_us": time_us, "text": "t"}
+
+    def test_xid_first_now_then_hourly_with_count(self):
+        n = self.notifier(now_us=0)
+        n.update(self.status(), [], [self.xid(13, 10)], 1000)
+        self.assertEqual(self.mails(), ["NVIDIA GPU error: Xid 13"])
+        n.update(self.status(), [], [self.xid(13, 20), self.xid(13, 30)],
+                 1100)
+        self.assertEqual(self.mails(), [])
+        n.update(self.status(), [], [], 1000 + nv.XID_REPEAT_SECONDS)
+        self.assertEqual(self.mails(), ["NVIDIA GPU error: Xid 13 (2 times)"])
+
+    def test_old_xids_not_mailed_on_first_run(self):
+        n = self.notifier(now_us=5000)
+        n.update(self.status(), [], [self.xid(79, 4000)], 1)
+        self.assertEqual(self.mails(), [])
+
+    def test_xids_from_early_boot_mailed_after_reboot(self):
+        n = self.notifier(state={"boot_id": "boot-1", "active": []},
+                          boot="boot-2", now_us=5000)
+        n.update(self.status(), [], [self.xid(79, 4000)], 1)
+        self.assertEqual(len(self.mails()), 1)
+
+    def test_nothing_queued_when_notifications_off(self):
+        self.config["notify"] = False
+        n = self.notifier()
+        n.update(self.status(92, 3), [], [self.xid(79, 10)], 1)
+        self.assertEqual(self.mails(), [])
+        self.assertIn("hot:GPU-1", n.state["active"])
+
+    def test_gpu_lost(self):
+        n = self.notifier()
+        n.update(self.status(error="smi_failed"), [], [], 1)
+        n.update(self.status(error="smi_failed"), [], [], 2)
+        n.update(self.status(), [], [], 3)
+        self.assertEqual(self.mails(), ["NVIDIA GPU not responding",
+                                        "NVIDIA GPU responding again"])
+
+
+class SendMail(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        d = self._tmp.name
+        self.outbox = os.path.join(d, "outbox")
+        os.makedirs(self.outbox)
+        self.config = os.path.join(d, "config.json")
+        with open(self.config, "w") as f:
+            f.write('{"notify": true}')
+        self.captured = os.path.join(d, "mail.txt")
+        self.sendmail = os.path.join(d, "sendmail")
+        with open(self.sendmail, "w") as f:
+            f.write("#!/bin/sh\necho \"$@\" > '%s.args'\ncat >> '%s'\n"
+                    % (self.captured, self.captured))
+        os.chmod(self.sendmail, 0o755)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def queue(self, name, data):
+        import json
+        with open(os.path.join(self.outbox, name), "w") as f:
+            f.write(json.dumps(data) if not isinstance(data, str) else data)
+
+    def send(self):
+        nv.send_mail(self.outbox, self.config, self.sendmail)
+        try:
+            with open(self.captured) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def test_fixed_headers_and_cleanup(self):
+        self.queue("1-1.json", {"subject": "Hot\nBcc: x@example.com",
+                                "body": "line\n.\nmore"})
+        mail = self.send()
+        self.assertIn("To: root\n", mail)
+        self.assertNotIn("\nBcc:", mail)
+        self.assertIn("Subject: [", mail)
+        self.assertIn("\n.\n", mail)       # sendmail -i keeps a lone dot
+        with open(self.captured + ".args") as f:
+            self.assertEqual(f.read().split(), ["-i", "--", "root"])
+        self.assertEqual(os.listdir(self.outbox), [])
+
+    def test_symlinks_and_junk_are_removed_unsent(self):
+        os.symlink(self.config, os.path.join(self.outbox, "2-1.json"))
+        self.queue("3-1.json", "{not json")
+        self.queue("4-1.json", "x" * (nv.MAX_MAIL_FILE + 10))
+        self.queue("ignored.txt", "{}")
+        self.assertEqual(self.send(), "")
+        self.assertEqual(os.listdir(self.outbox), ["ignored.txt"])
+
+    def test_off_means_dropped(self):
+        with open(self.config, "w") as f:
+            f.write('{"notify": false}')
+        self.queue("1-1.json", {"subject": "s", "body": "b"})
+        self.assertEqual(self.send(), "")
+        self.assertEqual(os.listdir(self.outbox), [])
+
+
 if __name__ == "__main__":
     unittest.main()

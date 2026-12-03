@@ -1,0 +1,40 @@
+[Unit]
+Description=NVIDIA GPU monitor (openmediavault-nvidiamanagement)
+Documentation=https://github.com/nader-eloshaiker/omv-plugin-nvidiamanagement
+ConditionPathExists=/etc/nvidiamgmtd/nvidiamgmtd.json
+After=systemd-modules-load.service nvidia-persistenced.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/nvidiamgmtd run
+Restart=on-failure
+RestartSec=30
+# Reading the GPU needs no privileges (/dev/nvidia* are 0666); the
+# kernel log needs the systemd-journal group. It never changes the GPU.
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+RuntimeDirectory=nvidiamgmtd
+RuntimeDirectoryMode=0700
+StateDirectory=nvidiamgmtd
+StateDirectoryMode=0700
+UMask=0077
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

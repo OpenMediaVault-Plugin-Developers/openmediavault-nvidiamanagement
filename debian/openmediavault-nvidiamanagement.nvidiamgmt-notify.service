@@ -1,0 +1,13 @@
+[Unit]
+Description=Send NVIDIA GPU notifications (openmediavault-nvidiamanagement)
+Documentation=https://github.com/nader-eloshaiker/omv-plugin-nvidiamanagement
+
+[Service]
+Type=oneshot
+# Root, because postfix's sendmail needs its setgid postdrop helper,
+# which the unprivileged daemon cannot run. It builds each mail itself
+# with fixed headers from the daemon's queued JSON.
+ExecStart=/usr/sbin/nvidiamgmtd send-mail
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full

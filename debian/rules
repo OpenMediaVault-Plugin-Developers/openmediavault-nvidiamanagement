@@ -3,6 +3,12 @@
 %:
 	dh $@
 
+# Salt (omv-salt deploy run nvidiamanagement) enables and starts the
+# units, not dpkg.
+override_dh_installsystemd:
+	dh_installsystemd --name=nvidiamgmtd --no-enable --no-start
+	dh_installsystemd --name=nvidiamgmt-notify --no-enable --no-start
+
 # The top-level Makefile is a developer helper only; keep debhelper's
 # build system away from it.
 override_dh_auto_clean override_dh_auto_build override_dh_auto_test override_dh_auto_install:
