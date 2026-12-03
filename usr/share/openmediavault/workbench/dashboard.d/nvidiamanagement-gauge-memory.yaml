@@ -1,0 +1,27 @@
+version: "1.0"
+type: dashboard-widget
+data:
+  id: 8ec12cca-d6f2-4323-98b0-381ad87d3536
+  permissions:
+    role:
+      - admin
+  title: _("NVIDIA GPU memory")
+  description: _("Memory used on the first NVIDIA GPU.")
+  type: chart
+  reloadPeriod: 10000
+  chart:
+    type: gauge
+    maxHeight: "150px"
+    min: 0
+    max: 100
+    displayValue: true
+    request:
+      service: NvidiaManagement
+      method: getGauges
+    label:
+      formatter: template
+      formatterConfig: "{% if value == value %}{{ value | tofixed(0) }} %{% else %}No reading{% endif %}"
+    dataConfig:
+      - label: _("Memory")
+        prop: memory
+        backgroundColor: "#5ac8fa"

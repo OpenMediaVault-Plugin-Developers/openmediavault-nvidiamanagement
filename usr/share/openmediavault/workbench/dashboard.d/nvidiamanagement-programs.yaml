@@ -1,0 +1,28 @@
+version: "1.0"
+type: dashboard-widget
+data:
+  id: 97bd3264-1a2b-435a-a4aa-31ebd1d5e7b5
+  type: datatable
+  title: _("NVIDIA GPU programs")
+  description: _("Displays the programs using the NVIDIA GPUs and the container each runs in.")
+  reloadPeriod: 10000
+  permissions:
+    role:
+      - admin
+  # Program and container names are untrusted text: plain columns only.
+  datatable:
+    columns:
+      - name: _("Program")
+        prop: program
+        flexGrow: 2
+      - name: _("Runs in")
+        prop: container
+        flexGrow: 2
+      - name: _("GPU memory")
+        prop: memory
+        flexGrow: 1
+    store:
+      proxy:
+        service: NvidiaManagement
+        get:
+          method: getProcesses

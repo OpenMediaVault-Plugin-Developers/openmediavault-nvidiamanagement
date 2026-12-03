@@ -1,0 +1,36 @@
+version: "1.0"
+type: dashboard-widget
+data:
+  id: f34610cf-74ad-4bea-8acc-edffa233310c
+  type: datatable
+  title: _("NVIDIA GPU")
+  description: _("Displays load, memory, temperature and power of each NVIDIA GPU.")
+  reloadPeriod: 10000
+  permissions:
+    role:
+      - admin
+  datatable:
+    columns:
+      - name: _("GPU")
+        prop: gpu
+        flexGrow: 2
+      - name: _("Load")
+        prop: load
+        flexGrow: 1
+      - name: _("Memory")
+        prop: memory
+        flexGrow: 2
+      - name: _("Temp.")
+        prop: temperature
+        flexGrow: 1
+      - name: _("Power")
+        prop: power
+        flexGrow: 1
+      - name: _("Programs")
+        prop: programs
+        flexGrow: 1
+    store:
+      proxy:
+        service: NvidiaManagement
+        get:
+          method: getSummary

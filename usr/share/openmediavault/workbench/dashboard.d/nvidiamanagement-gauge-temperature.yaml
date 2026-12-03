@@ -1,0 +1,27 @@
+version: "1.0"
+type: dashboard-widget
+data:
+  id: fa5d807a-af13-4656-a73d-49e1f2e35c6c
+  permissions:
+    role:
+      - admin
+  title: _("NVIDIA GPU temperature")
+  description: _("Temperature of the first NVIDIA GPU.")
+  type: chart
+  reloadPeriod: 10000
+  chart:
+    type: gauge
+    maxHeight: "150px"
+    min: 0
+    max: 100
+    displayValue: true
+    request:
+      service: NvidiaManagement
+      method: getGauges
+    label:
+      formatter: template
+      formatterConfig: "{% if value == value %}{{ value | tofixed(0) }} °C{% else %}No reading{% endif %}"
+    dataConfig:
+      - label: _("Temperature")
+        prop: temperature
+        backgroundColor: "#ff9500"

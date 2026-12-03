@@ -1,0 +1,27 @@
+version: "1.0"
+type: dashboard-widget
+data:
+  id: 2d6cfb67-7227-4652-aaf0-a96dd7d51754
+  permissions:
+    role:
+      - admin
+  title: _("NVIDIA GPU load")
+  description: _("Load of the first NVIDIA GPU.")
+  type: chart
+  reloadPeriod: 10000
+  chart:
+    type: gauge
+    maxHeight: "150px"
+    min: 0
+    max: 100
+    displayValue: true
+    request:
+      service: NvidiaManagement
+      method: getGauges
+    label:
+      formatter: template
+      formatterConfig: "{% if value == value %}{{ value | tofixed(0) }} %{% else %}No reading{% endif %}"
+    dataConfig:
+      - label: _("Load")
+        prop: load
+        backgroundColor: "#4cd964"
