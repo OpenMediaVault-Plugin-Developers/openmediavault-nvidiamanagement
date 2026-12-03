@@ -311,10 +311,62 @@ class DriverChecks(unittest.TestCase):
         self.assertEqual(checks["secure_boot"]["state"], "warning")
         self.assertEqual(checks["conflicts"]["data"]["modules"], ["nvidiafb"])
 
+    def test_debian_module_names(self):
+        base = "lib/modules/%s/" % self.RUNNING
+        self.put(base + "modules.dep",
+                 "updates/dkms/nvidia-current.ko.xz:\n"
+                 "updates/dkms/nvidia-current-uvm.ko.xz:\n")
+        self.assertTrue(nv.has_nvidia_module(self.root, self.RUNNING))
+        for helper_only in ("nvidia-uvm.ko", "nvidia-current-modeset.ko",
+                            "nvidia-drm.ko.zst", "nvidiafb.ko",
+                            "nvidia-wmi-ec-backlight.ko.xz"):
+            self.put(base + "modules.dep", "kernel/x/%s:\n" % helper_only)
+            self.assertFalse(nv.has_nvidia_module(self.root, self.RUNNING),
+                             helper_only)
+        for name in ("nvidia-current-open.ko", "nvidia-tesla-535.ko.xz",
+                     "nvidia-legacy-390xx.ko"):
+            self.put(base + "modules.dep", "updates/dkms/%s:\n" % name)
+            self.assertTrue(nv.has_nvidia_module(self.root, self.RUNNING),
+                            name)
+
     def test_module_found_without_modules_dep(self):
         self.put("boot/vmlinuz-%s" % self.RUNNING)
         self.put("lib/modules/%s/updates/dkms/nvidia.ko.zst" % self.RUNNING)
         self.assertTrue(nv.has_nvidia_module(self.root, self.RUNNING))
+
+
+class RunSmi(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.smi = os.path.join(self._tmp.name, "nvidia-smi")
+        self.saved = (nv.NVIDIA_SMI, nv.SMI_TIMEOUT, nv._stuck)
+        nv.NVIDIA_SMI, nv.SMI_TIMEOUT, nv._stuck = self.smi, 1, None
+
+    def tearDown(self):
+        if nv._stuck is not None:
+            nv._stuck.kill()
+            nv._stuck.wait()
+        nv.NVIDIA_SMI, nv.SMI_TIMEOUT, nv._stuck = self.saved
+        self._tmp.cleanup()
+
+    def script(self, text):
+        with open(self.smi, "w") as f:
+            f.write("#!/bin/sh\n" + text)
+        os.chmod(self.smi, 0o755)
+
+    def test_hang_gives_plain_words(self):
+        self.script("exec sleep 30\n")
+        data, error = nv.run_smi()
+        self.assertIsNone(data)
+        self.assertEqual(error, "nvidia-smi did not answer within 1 seconds")
+        self.assertNotIn("'", error)
+
+    def test_failure_and_missing(self):
+        self.script("echo 'No devices were found'; exit 6\n")
+        self.assertEqual(nv.run_smi(), (None, "No devices were found"))
+        os.unlink(self.smi)
+        self.assertEqual(nv.run_smi(), (None, "nvidia-smi is not installed"))
 
 
 class Config(unittest.TestCase):
@@ -379,6 +431,15 @@ class FollowerParsing(unittest.TestCase):
                          (5, "attention"))
         self.assertEqual(self.f.take_new(), [])
         self.assertNotIn("time_us", self.f.recent()[0])
+
+    def test_restart_carries_on_after_the_last_entry(self):
+        import json
+        self.assertIsNone(self.f.cursor)
+        self.f.handle(json.dumps({"MESSAGE": "usb 1-1: new device",
+                                  "__CURSOR": "s=ab;i=12;b=cd"}).encode())
+        self.f.handle(json.dumps({"MESSAGE": "x",
+                                  "__CURSOR": "--evil option"}).encode())
+        self.assertEqual(self.f.cursor, "s=ab;i=12;b=cd")
 
     def test_binary_message_and_garbage(self):
         message = list(b"NVRM: Xid (0000:01:00): 13, bad \xff name")
@@ -484,6 +545,13 @@ class NotifierRules(unittest.TestCase):
         n.update(self.status(), [], [], 1000 + nv.XID_REPEAT_SECONDS)
         self.assertEqual(self.mails(), ["NVIDIA GPU error: Xid 13 (2 times)"])
 
+    def test_unwritable_outbox_does_not_stop_xids(self):
+        with open(self.outbox, "w") as f:      # a file, not a directory
+            f.write("")
+        n = self.notifier(now_us=0)
+        n.update(self.status(92, 3), [], [self.xid(79, 10)], 1000)
+        self.assertIn("79", n.state["xid_last_sent"])
+
     def test_old_xids_not_mailed_on_first_run(self):
         n = self.notifier(now_us=5000)
         n.update(self.status(), [], [self.xid(79, 4000)], 1)
@@ -560,9 +628,23 @@ class SendMail(unittest.TestCase):
         os.symlink(self.config, os.path.join(self.outbox, "2-1.json"))
         self.queue("3-1.json", "{not json")
         self.queue("4-1.json", "x" * (nv.MAX_MAIL_FILE + 10))
-        self.queue("ignored.txt", "{}")
+        self.queue("other.txt", "{}")
+        os.mkdir(os.path.join(self.outbox, "a-directory"))
         self.assertEqual(self.send(), "")
-        self.assertEqual(os.listdir(self.outbox), ["ignored.txt"])
+        # Nothing is left, or the path unit would start again and again.
+        self.assertEqual(os.listdir(self.outbox), [])
+        self.assertTrue(os.path.isfile(self.config))   # the link's target
+
+    def test_linked_outbox_is_not_followed(self):
+        import shutil
+        elsewhere = os.path.join(self._tmp.name, "elsewhere")
+        os.makedirs(elsewhere)
+        with open(os.path.join(elsewhere, "1-1.json"), "w") as f:
+            f.write('{"subject": "s", "body": "b"}')
+        shutil.rmtree(self.outbox)
+        os.symlink(elsewhere, self.outbox)
+        self.assertEqual(self.send(), "")
+        self.assertEqual(os.listdir(elsewhere), ["1-1.json"])
 
     def test_off_means_dropped(self):
         with open(self.config, "w") as f:

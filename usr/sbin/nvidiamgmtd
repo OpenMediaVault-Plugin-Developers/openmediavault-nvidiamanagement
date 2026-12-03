@@ -384,7 +384,13 @@ def xid_info(xid):
 
 
 _KERNEL = re.compile(r"[A-Za-z0-9._+~-]{1,100}")
-_NVIDIA_KO = re.compile(r"(?:^|/)nvidia\.ko(?:\.(?:xz|zst|gz))?:", re.MULTILINE)
+# The main module under the names it is installed with: nvidia.ko from
+# NVIDIA's packages and installer, nvidia-current.ko and the like from
+# Debian's own (which renames the files, not the module). Not the helper
+# modules (nvidia-uvm, nvidia-modeset, nvidia-drm, nvidia-peermem).
+_NVIDIA_NAME = (r"nvidia(?:-current|-tesla(?:-\d+)?|-legacy-\d+xx)?(?:-open)?"
+                r"\.ko(?:\.(?:xz|zst|gz))?")
+_NVIDIA_KO = re.compile(r"(?:^|/)%s:" % _NVIDIA_NAME, re.MULTILINE)
 SECURE_BOOT_VAR = ("sys/firmware/efi/efivars/"
                    "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
 
@@ -398,7 +404,7 @@ def _read(path, limit=65536):
 
 
 def has_nvidia_module(root, kernel):
-    """Whether kernel `kernel` has an nvidia.ko (DKMS or packaged). depmod
+    """Whether kernel `kernel` has the NVIDIA module (DKMS or packaged). depmod
     lists every module in modules.dep; walk the tree only without it."""
     base = os.path.join(root, "lib", "modules", kernel)
     dep = _read(os.path.join(base, "modules.dep"), 8 * 2 ** 20)
@@ -406,8 +412,7 @@ def has_nvidia_module(root, kernel):
         return bool(_NVIDIA_KO.search(dep))
     for top in ("updates", "extra", "kernel/drivers/video"):
         for _dirpath, _dirs, files in os.walk(os.path.join(base, top)):
-            if any(re.fullmatch(r"nvidia\.ko(\.(xz|zst|gz))?", f)
-                   for f in files):
+            if any(re.fullmatch(_NVIDIA_NAME, f) for f in files):
                 return True
     return False
 
@@ -509,16 +514,44 @@ def driver_checks(kernel, root="/", smi_driver=None):
     return checks
 
 
+_stuck = None
+
+
 def run_smi():
-    """(dict, None) from one `nvidia-smi -q -x`, or (None, error text)."""
+    """(dict, None) from one `nvidia-smi -q -x`, or (None, error text).
+    nvidia-smi can hang in the kernel when the GPU stops answering, and
+    then cannot be killed: it is left behind, and no second one is started
+    while it lives, so the daemon keeps running and reports the GPU."""
+    global _stuck
+    if _stuck is not None:
+        if _stuck.poll() is None:
+            return None, "nvidia-smi did not answer and is still stuck"
+        _stuck = None
+    if not os.path.exists(NVIDIA_SMI):
+        return None, "nvidia-smi is not installed"
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
     try:
-        proc = subprocess.run([NVIDIA_SMI, "-q", "-x"], capture_output=True,
-                              timeout=SMI_TIMEOUT, env=env, check=False)
+        child = subprocess.Popen([NVIDIA_SMI, "-q", "-x"],
+                                 stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, env=env)
     except FileNotFoundError:
         return None, "nvidia-smi is not installed"
-    except (OSError, subprocess.SubprocessError) as e:
-        return None, clean_text("nvidia-smi did not answer: %s" % e)
+    except OSError as e:
+        return None, "nvidia-smi could not be started (error %d)" % (
+            e.errno or 0)
+    try:
+        stdout, stderr = child.communicate(timeout=SMI_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        try:
+            child.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            _stuck = child
+        return None, ("nvidia-smi did not answer within %d seconds"
+                      % SMI_TIMEOUT)
+    proc = subprocess.CompletedProcess(child.args, child.returncode,
+                                       stdout, stderr)
     if proc.returncode != 0:
         message = (proc.stdout or proc.stderr or b"").decode(
             "utf-8", "replace").strip().splitlines()
@@ -644,6 +677,9 @@ def write_json_atomic(path, data, mode=0o600):
         raise
 
 
+_CURSOR = re.compile(r"[A-Za-z0-9=;_-]{1,512}")
+
+
 class XidFollower(threading.Thread):
     """Follows this boot's kernel log through journalctl and keeps the
     recent Xid errors. `take_new()` returns events not handed out yet."""
@@ -656,6 +692,7 @@ class XidFollower(threading.Thread):
         self.new = []
         self.bus_uuid = {}
         self.proc = None
+        self.cursor = None
 
     def handle(self, raw):
         if len(raw) > MAX_MAIL_FILE:
@@ -666,6 +703,9 @@ class XidFollower(threading.Thread):
             return
         if not isinstance(entry, dict):
             return
+        cursor = entry.get("__CURSOR")
+        if isinstance(cursor, str) and _CURSOR.fullmatch(cursor):
+            self.cursor = cursor
         message = entry.get("MESSAGE")
         if isinstance(message, list):   # not valid UTF-8
             message = bytes(b & 0xff for b in message[:4096]
@@ -693,10 +733,14 @@ class XidFollower(threading.Thread):
 
     def run(self):
         while not self.stop_event.is_set():
+            # After a restart of journalctl, carry on after the last entry
+            # read, so no Xid is listed twice.
+            start = (["--after-cursor=" + self.cursor] if self.cursor
+                     else ["--lines=all"])
             try:
                 self.proc = subprocess.Popen(
                     [JOURNALCTL, "--dmesg", "--boot", "--follow",
-                     "--output=json", "--lines=all", "--no-pager"],
+                     "--output=json", "--no-pager"] + start,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     env={"PATH": "/usr/bin:/bin", "LC_ALL": "C",
                          "SYSTEMD_COLORS": "0"})
@@ -773,10 +817,15 @@ class Notifier:
         if not self.allowed(kind):
             return
         self.counter += 1
-        os.makedirs(self.outbox, mode=0o700, exist_ok=True)
         name = "%d-%d.json" % (time.time_ns(), self.counter)
-        write_json_atomic(os.path.join(self.outbox, name),
-                          {"subject": subject, "body": body})
+        # A mail that cannot be written (/run full) is logged and lost; it
+        # must not stop the rest of update(), the Xids above all.
+        try:
+            os.makedirs(self.outbox, mode=0o700, exist_ok=True)
+            write_json_atomic(os.path.join(self.outbox, name),
+                              {"subject": subject, "body": body})
+        except OSError as e:
+            log.warning("Cannot queue the notification %r: %s", subject, e)
 
     def _condition(self, key, kind, active, subject, body, cleared=None,
                    hold=0, now=0):
@@ -944,17 +993,45 @@ def send_mail(outbox=OUTBOX_DIR, config_path=CONFIG_FILE, sendmail=SENDMAIL):
     sendmail. Files are opened without following links, must be small
     regular files, and are always removed."""
     config = load_config(config_path)
+    # The outbox belongs to the unprivileged daemon, which could replace
+    # it with a link: open it without following one, and work only
+    # relative to that open directory from here on.
     try:
-        names = sorted(os.listdir(outbox))
+        dfd = os.open(outbox, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return 0
-    host = clean_text(socket.gethostname(), 64)
-    for name in names:
-        if not re.fullmatch(r"\d{1,20}-\d{1,9}\.json", name):
-            continue
-        path = os.path.join(outbox, name)
+    except OSError as e:
+        log.warning("Not a usable outbox: %s (error %d)", outbox, e.errno or 0)
+        return 0
+    try:
+        return _send_queued(dfd, config, sendmail)
+    finally:
+        os.close(dfd)
+
+
+def _remove(name, dfd):
+    """Remove an outbox entry; an empty directory too (unlink fails on
+    one with EISDIR on Linux, EPERM elsewhere)."""
+    try:
+        os.unlink(name, dir_fd=dfd)
+    except OSError:
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            os.rmdir(name, dir_fd=dfd)
+        except OSError:
+            pass
+
+
+def _send_queued(dfd, config, sendmail):
+    host = clean_text(socket.gethostname(), 64)
+    for name in sorted(os.listdir(dfd)):
+        # Everything is removed, sent or not, so the path unit that
+        # watches for a non-empty outbox does not start again and again.
+        if not re.fullmatch(r"\d{1,20}-\d{1,9}\.json", name):
+            _remove(name, dfd)
+            continue
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=dfd)
             with os.fdopen(fd, "rb") as f:
                 info = os.fstat(f.fileno())
                 data = (f.read(MAX_MAIL_FILE + 1)
@@ -964,10 +1041,7 @@ def send_mail(outbox=OUTBOX_DIR, config_path=CONFIG_FILE, sendmail=SENDMAIL):
         except (OSError, ValueError):
             message = None
         finally:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            _remove(name, dfd)
         if not config["notify"] or not isinstance(message, dict):
             continue
         subject = clean_text(message.get("subject"), 150)
