@@ -1,0 +1,17 @@
+[
+	{
+		"type": "rpc",
+		"id": "rpc.nvidiamanagement.setsettings",
+		"params": {
+			"type": "object",
+			"properties": {
+				"enable": { "type": "boolean", "required": true },
+				"interval": { "type": "integer", "minimum": 5, "maximum": 60, "required": true },
+				"tempmargin": { "type": "integer", "minimum": 0, "maximum": 30, "required": true },
+				"notifytemp": { "type": "boolean", "required": true },
+				"notifyxid": { "type": "boolean", "required": true },
+				"notifydriver": { "type": "boolean", "required": true }
+			}
+		}
+	}
+]

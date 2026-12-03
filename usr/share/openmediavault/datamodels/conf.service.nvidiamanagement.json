@@ -1,0 +1,39 @@
+{
+	"type": "config",
+	"id": "conf.service.nvidiamanagement",
+	"title": "NVIDIA GPU",
+	"queryinfo": {
+		"xpath": ".//services/nvidiamanagement",
+		"iterable": false
+	},
+	"properties": {
+		"enable": {
+			"type": "boolean",
+			"default": true
+		},
+		"interval": {
+			"type": "integer",
+			"minimum": 5,
+			"maximum": 60,
+			"default": 10
+		},
+		"tempmargin": {
+			"type": "integer",
+			"minimum": 0,
+			"maximum": 30,
+			"default": 5
+		},
+		"notifytemp": {
+			"type": "boolean",
+			"default": true
+		},
+		"notifyxid": {
+			"type": "boolean",
+			"default": true
+		},
+		"notifydriver": {
+			"type": "boolean",
+			"default": true
+		}
+	}
+}
