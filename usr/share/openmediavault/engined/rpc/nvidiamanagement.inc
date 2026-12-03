@@ -42,6 +42,7 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 		$this->registerMethod("getGpus");
 		$this->registerMethod("getSummary");
 		$this->registerMethod("getGauges");
+		$this->registerMethod("getOverview");
 		$this->registerMethod("getDetails");
 		$this->registerMethod("getProcesses");
 		$this->registerMethod("getHealth");
@@ -150,6 +151,97 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 			"encoder" => $num($gpu['utilization']['encoder'] ?? null),
 			"decoder" => $num($gpu['utilization']['decoder'] ?? null)
 		];
+	}
+
+	/**
+	 * Overview tab: one row per reading and GPU, drawn as a bar:
+	 * {gpu, reading, level (0-100), text, warn}. warn is the level at
+	 * which the bar turns to the warning colour, 0 for never. The bar text
+	 * goes through the workbench template engine, which escapes it, so it
+	 * holds no apostrophes or other characters that would show as entities.
+	 */
+	public function getOverview($params, $context)
+	{
+		$this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+		$status = $this->readStatus();
+		$rows = [];
+		if (empty($status['gpus'])) {
+			return [["gpu" => "", "reading" => gettext("Monitoring"),
+				"level" => 0, "text" => $this->problemText($status),
+				"warn" => 0]];
+		}
+		$noReading = gettext("No reading");
+		foreach ($status['gpus'] as $gpu) {
+			$label = sprintf(gettext("GPU %d"), $gpu['index'] ?? 0);
+			$add = function($reading, $level, $text, $warn = 0)
+					use (&$rows, $label, $noReading) {
+				$known = is_numeric($level);
+				$rows[] = ["gpu" => $label, "reading" => $reading,
+					"level" => $known ? max(0, min(100, round($level, 1))) : 0,
+					"text" => ($known && $text !== "") ? $text : $noReading,
+					"warn" => $warn];
+			};
+			$use = $gpu['utilization'] ?? [];
+			$mem = $gpu['memory'] ?? [];
+			$temp = $gpu['temperature'] ?? [];
+			$power = $gpu['power'] ?? [];
+			$add(gettext("Load"), $use['gpu'] ?? null,
+				self::unit($use['gpu'] ?? null, "%"));
+			$add(gettext("Memory"),
+				self::percent($mem['used'] ?? null, $mem['total'] ?? null),
+				is_numeric($mem['total'] ?? null) ?
+					sprintf(gettext("%s of %s"), self::mib($mem['used'] ?? null),
+						self::mib($mem['total'])) : "", 95);
+			[$level, $text] = $this->temperatureBar($temp);
+			// The bar warns exactly when a notification would be sent.
+			$add(gettext("Temperature"), $level, $text,
+				empty($temp['hot']) ? 0 : 0.01);
+			$add(gettext("Power"),
+				self::percent($power['draw'] ?? null, $power['limit'] ?? null),
+				is_numeric($power['limit'] ?? null) ?
+					sprintf(gettext("%s of %s"), self::unit($power['draw'] ?? null, "W", 0),
+						self::unit($power['limit'], "W", 0)) :
+					self::unit($power['draw'] ?? null, "W", 0));
+			$add(gettext("Video encoder (NVENC)"), $use['encoder'] ?? null,
+				self::unit($use['encoder'] ?? null, "%"));
+			$add(gettext("Video decoder (NVDEC)"), $use['decoder'] ?? null,
+				self::unit($use['decoder'] ?? null, "%"));
+			if (is_numeric($gpu['fan'] ?? null)) {
+				$add(gettext("Fan"), $gpu['fan'], self::unit($gpu['fan'], "%"));
+			}
+		}
+		return $rows;
+	}
+
+	/**
+	 * Temperature as a share of the highest temperature the card allows
+	 * (its own limit, else its slowdown point, else the fixed 85 °C), and
+	 * the text for the bar.
+	 */
+	private function temperatureBar(array $temp)
+	{
+		$now = $temp['gpu'] ?? null;
+		if (!is_numeric($now)) {
+			return [null, ""];
+		}
+		$nowText = self::unit($now, "°C", 0);
+		switch ($temp['rule'] ?? "") {
+		case "limit":
+			if (is_numeric($temp['limit_margin'] ?? null)) {
+				return [self::percent($now, $now + $temp['limit_margin']),
+					sprintf(gettext("%s, %s °C below the limit of the card"),
+						$nowText, round($temp['limit_margin']))];
+			}
+			break;
+		case "slowdown":
+			if (is_numeric($temp['slowdown'] ?? null)) {
+				return [self::percent($now, $temp['slowdown']),
+					sprintf(gettext("%s, the card slows down at %s °C"),
+						$nowText, $temp['slowdown'])];
+			}
+			break;
+		}
+		return [self::percent($now, 85), $nowText];
 	}
 
 	/**
@@ -608,6 +700,12 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 			$value = round($value, $decimals);
 		}
 		return $unit === "%" ? "{$value} %" : "{$value} {$unit}";
+	}
+
+	private static function percent($part, $whole)
+	{
+		return (is_numeric($part) && is_numeric($whole) && $whole > 0) ?
+			100 * $part / $whole : null;
 	}
 
 	private static function mib($value)
