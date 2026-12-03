@@ -187,5 +187,135 @@ class Containers(unittest.TestCase):
             self.assertIsNone(nv.process_container("../etc", root))
 
 
+class Xid(unittest.TestCase):
+    def test_both_bus_formats(self):
+        for line in ("NVRM: Xid (PCI:0000:0f:00): 79, pid='<unknown>', "
+                     "name=<unknown>, GPU has fallen off the bus.",
+                     "NVRM: Xid (0000:0f:00): 79, GPU has fallen off the bus."):
+            xid = nv.parse_xid(line)
+            self.assertEqual((xid["bus"], xid["xid"]), ("0:0f:00", 79), line)
+
+    def test_text_is_cleaned(self):
+        xid = nv.parse_xid("NVRM: Xid (PCI:0000:01:00): 13, pid=4242, "
+                           "name=ev\x1bil, Graphics Exception")
+        self.assertEqual(xid["xid"], 13)
+        self.assertNotIn("\x1b", xid["text"])
+
+    def test_not_xid(self):
+        for line in ("NVRM: loading NVIDIA UNIX Open Kernel Module", "",
+                     "NVRM: Xid (PCI:zz:0f:00): 79", None):
+            self.assertIsNone(nv.parse_xid(line))
+
+    def test_gpu_at_line(self):
+        self.assertEqual(
+            nv.parse_gpu_at("NVRM: GPU at PCI:0000:0f:00: "
+                            "GPU-00000000-1111-2222-3333-444444444444"),
+            ("0:0f:00", "GPU-00000000-1111-2222-3333-444444444444"))
+
+    def test_bus_key_matches_smi(self):
+        self.assertEqual(nv.bus_key("00000000:0F:00.0"), "0:0f:00")
+        self.assertEqual(nv.bus_key("PCI:0000:0f:00"), "0:0f:00")
+        self.assertIsNone(nv.bus_key("nonsense"))
+
+    def test_info(self):
+        self.assertEqual(nv.xid_info(13)[0], "program")
+        self.assertEqual(nv.xid_info(79)[0], "attention")
+        self.assertEqual(nv.xid_info(9999), nv.XID_UNKNOWN)
+
+
+class DriverChecks(unittest.TestCase):
+    RUNNING = "7.0.14-31-pve"
+    OTHER = "6.17.13-21-pve"
+    NEW = "7.1.2-1-pve"
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def put(self, rel, text=""):
+        path = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def kernel(self, version, module=True, headers=True):
+        self.put("boot/vmlinuz-%s" % version)
+        dep = "kernel/fs/ext4/ext4.ko.xz: kernel/fs/jbd2/jbd2.ko.xz\n"
+        if module:
+            dep += "updates/dkms/nvidia.ko.xz:\nupdates/dkms/nvidia-uvm.ko.xz: updates/dkms/nvidia.ko.xz\n"
+        self.put("lib/modules/%s/modules.dep" % version, dep)
+        if headers:
+            os.makedirs(os.path.join(self.root, "lib/modules", version,
+                                     "build"))
+
+    def loaded(self, version="620.70.10", open_module=True):
+        self.put("sys/module/nvidia/version", version + "\n")
+        self.put("proc/driver/nvidia/version",
+                 "NVRM version: NVIDIA UNIX %sKernel Module for x86_64  %s\n"
+                 % ("Open " if open_module else "", version))
+
+    def by_id(self, **kwargs):
+        return {c["id"]: c for c in nv.driver_checks(self.RUNNING, self.root,
+                                                     **kwargs)}
+
+    def test_healthy(self):
+        self.kernel(self.RUNNING)
+        self.kernel(self.OTHER)
+        self.loaded()
+        self.put("usr/lib/x86_64-linux-gnu/libnvidia-ml.so.620.70.10")
+        checks = self.by_id()
+        self.assertEqual(checks["driver_loaded"]["state"], "ok")
+        self.assertTrue(checks["driver_loaded"]["data"]["open"])
+        self.assertEqual(checks["version_match"]["state"], "ok")
+        self.assertEqual(checks["running_kernel"]["state"], "ok")
+        self.assertEqual(checks["other_kernels"]["state"], "ok")
+        self.assertEqual(checks["other_kernels"]["data"]["kernels"],
+                         [self.OTHER])
+        self.assertEqual(checks["conflicts"]["state"], "ok")
+        self.assertIsNone(checks["secure_boot"]["data"]["enabled"])
+
+    def test_new_kernel_without_module_or_headers(self):
+        self.kernel(self.RUNNING)
+        self.kernel(self.NEW, module=False, headers=False)
+        self.loaded()
+        other = self.by_id()["other_kernels"]
+        self.assertEqual(other["state"], "warning")
+        self.assertEqual(other["data"]["missing"], [self.NEW])
+        self.assertEqual(other["data"]["headers_missing"], [self.NEW])
+
+    def test_running_kernel_without_module(self):
+        self.kernel(self.RUNNING, module=False)
+        checks = self.by_id()
+        self.assertEqual(checks["driver_loaded"]["state"], "error")
+        self.assertEqual(checks["running_kernel"]["state"], "error")
+        self.assertNotIn("version_match", checks)
+
+    def test_version_mismatch_after_upgrade(self):
+        self.kernel(self.RUNNING)
+        self.loaded("620.70.10")
+        check = self.by_id(smi_driver="625.10.01")["version_match"]
+        self.assertEqual(check["state"], "error")
+
+    def test_secure_boot_and_conflicts(self):
+        self.kernel(self.RUNNING, module=False)
+        self.put(nv.SECURE_BOOT_VAR.replace("/", os.sep))
+        with open(os.path.join(self.root, nv.SECURE_BOOT_VAR), "wb") as f:
+            f.write(b"\x06\x00\x00\x00\x01")
+        self.put("sys/module/nvidiafb/refcnt", "0\n")
+        checks = self.by_id()
+        self.assertTrue(checks["secure_boot"]["data"]["enabled"])
+        self.assertEqual(checks["secure_boot"]["state"], "warning")
+        self.assertEqual(checks["conflicts"]["data"]["modules"], ["nvidiafb"])
+
+    def test_module_found_without_modules_dep(self):
+        self.put("boot/vmlinuz-%s" % self.RUNNING)
+        self.put("lib/modules/%s/updates/dkms/nvidia.ko.zst" % self.RUNNING)
+        self.assertTrue(nv.has_nvidia_module(self.root, self.RUNNING))
+
+
 if __name__ == "__main__":
     unittest.main()

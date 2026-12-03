@@ -279,6 +279,204 @@ def process_container(pid, proc_root="/proc"):
         return None
 
 
+# Xid errors: what the driver logs when a GPU or a program on it hits an
+# error. Severity: "program" (usually the program's own bug), "attention"
+# (the card needs a reset, a reboot or a look), "info". Wording based on
+# NVIDIA's Xid catalogue:
+# https://docs.nvidia.com/deploy/xid-errors/latest/analyzing-xid-catalog.html
+XID_INFO = {
+    13: ("program", "A program hit a graphics engine error (usually a bug in the program)."),
+    31: ("program", "A program read GPU memory it should not (usually a bug in the program)."),
+    43: ("program", "A program stopped after a GPU error; other programs are not affected."),
+    45: ("info", "A program's GPU work was stopped (it ended or was killed)."),
+    48: ("attention", "Uncorrectable GPU memory error (ECC)."),
+    61: ("attention", "Internal GPU microcontroller error."),
+    62: ("attention", "Internal GPU microcontroller stopped. Reset the GPU or restart the NAS."),
+    63: ("attention", "GPU memory page retired or row remapped. Reset the GPU when convenient."),
+    64: ("attention", "Retiring a faulty GPU memory page failed."),
+    68: ("program", "Video decoder error."),
+    69: ("program", "Graphics engine error."),
+    74: ("attention", "NVLink error."),
+    79: ("attention", "The GPU has fallen off the bus. Check its power cable, seating and slot."),
+    92: ("attention", "Many correctable GPU memory errors."),
+    94: ("attention", "Contained GPU memory error. Restart the affected program."),
+    95: ("attention", "Uncontained GPU memory error. Reset the GPU or restart the NAS."),
+    109: ("program", "A program's GPU work took too long (context switch timeout)."),
+    119: ("attention", "The GPU's firmware (GSP) stopped answering. Reset the GPU or restart the NAS."),
+    120: ("attention", "Error in the GPU's firmware (GSP). Reset the GPU or restart the NAS."),
+    140: ("attention", "Unrecovered GPU memory error (ECC)."),
+    143: ("attention", "The GPU failed to start."),
+    154: ("attention", "The driver asks for a recovery action (reset or restart)."),
+}
+XID_UNKNOWN = ("attention", "GPU error; see NVIDIA's Xid catalogue for this number.")
+
+_BUS = r"(?:PCI:)?([0-9A-Fa-f]{4,8}):([0-9A-Fa-f]{2}):([0-9A-Fa-f]{2})(?:\.[0-7])?"
+_XID = re.compile(r"NVRM: Xid \(" + _BUS + r"\): (\d{1,4})(?:, (.*))?$")
+_GPU_AT = re.compile(r"NVRM: GPU at " + _BUS + r": (GPU-[0-9a-f]{8}-[0-9a-f]{4}"
+                     r"-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+
+
+def bus_key(bus_id):
+    """"0:0f:00" for "00000000:0F:00.0", "PCI:0000:0f:00" or "0000:0f:00",
+    so nvidia-smi bus IDs and kernel log lines can be compared."""
+    match = re.fullmatch(_BUS, bus_id or "")
+    if not match:
+        return None
+    return "%x:%02x:%02x" % tuple(int(g, 16) for g in match.groups())
+
+
+def parse_xid(message):
+    """{"bus", "xid", "text"} for an `NVRM: Xid` kernel log line, else None."""
+    match = _XID.search(message or "")
+    if not match:
+        return None
+    domain, bus, device, xid, text = match.groups()
+    return {"bus": "%x:%02x:%02x" % (int(domain, 16), int(bus, 16),
+                                     int(device, 16)),
+            "xid": int(xid), "text": clean_text(text) or ""}
+
+
+def parse_gpu_at(message):
+    """(bus key, uuid) for the `NVRM: GPU at PCI:...: GPU-<uuid>` line the
+    driver logs before a GPU's first Xid, else None."""
+    match = _GPU_AT.search(message or "")
+    if not match:
+        return None
+    domain, bus, device, uuid = match.groups()
+    return ("%x:%02x:%02x" % (int(domain, 16), int(bus, 16), int(device, 16)),
+            uuid)
+
+
+def xid_info(xid):
+    return XID_INFO.get(xid, XID_UNKNOWN)
+
+
+_KERNEL = re.compile(r"[A-Za-z0-9._+~-]{1,100}")
+_NVIDIA_KO = re.compile(r"(?:^|/)nvidia\.ko(?:\.(?:xz|zst|gz))?:", re.MULTILINE)
+SECURE_BOOT_VAR = ("sys/firmware/efi/efivars/"
+                   "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+
+
+def _read(path, limit=65536):
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def has_nvidia_module(root, kernel):
+    """Whether kernel `kernel` has an nvidia.ko (DKMS or packaged). depmod
+    lists every module in modules.dep; walk the tree only without it."""
+    base = os.path.join(root, "lib", "modules", kernel)
+    dep = _read(os.path.join(base, "modules.dep"), 8 * 2 ** 20)
+    if dep is not None:
+        return bool(_NVIDIA_KO.search(dep))
+    for top in ("updates", "extra", "kernel/drivers/video"):
+        for _dirpath, _dirs, files in os.walk(os.path.join(base, top)):
+            if any(re.fullmatch(r"nvidia\.ko(\.(xz|zst|gz))?", f)
+                   for f in files):
+                return True
+    return False
+
+
+def installed_kernels(root):
+    """Kernel versions with an image in /boot, newest name last."""
+    kernels = []
+    try:
+        names = os.listdir(os.path.join(root, "boot"))
+    except OSError:
+        return kernels
+    for name in names:
+        if name.startswith("vmlinuz-") and _KERNEL.fullmatch(name[8:]):
+            kernels.append(name[8:])
+    return sorted(kernels)
+
+
+def library_version(root):
+    """The user-space driver version from libnvidia-ml.so.<version>."""
+    for directory in sorted(os.listdir(os.path.join(root, "usr", "lib"))
+                            if os.path.isdir(os.path.join(root, "usr", "lib"))
+                            else []):
+        path = os.path.join(root, "usr", "lib", directory)
+        try:
+            names = os.listdir(path)
+        except OSError:
+            continue
+        for name in names:
+            match = re.fullmatch(r"libnvidia-ml\.so\.(\d+\.\d+(?:\.\d+)?)",
+                                 name)
+            if match:
+                return match.group(1)
+    return None
+
+
+def secure_boot(root):
+    """True or False on UEFI systems, None on BIOS systems or if unknown."""
+    if not os.path.isdir(os.path.join(root, "sys", "firmware", "efi")):
+        return None
+    try:
+        with open(os.path.join(root, SECURE_BOOT_VAR), "rb") as f:
+            data = f.read(64)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    # 4 bytes of attributes, then the value.
+    return len(data) >= 5 and data[4] == 1
+
+
+def driver_checks(kernel, root="/", smi_driver=None):
+    """Health checks for the driver and the kernels, without root. Rows of
+    {"id", "state" (ok, warning, error, info), "data"}; the web UI words
+    them."""
+    checks = []
+    module_dir = os.path.join(root, "sys", "module", "nvidia")
+    loaded = os.path.isdir(module_dir)
+    module_version = (_read(os.path.join(module_dir, "version")) or
+                      "").strip() or None
+    proc_version = _read(os.path.join(root, "proc", "driver", "nvidia",
+                                      "version")) or ""
+    library = smi_driver or library_version(root)
+    checks.append({"id": "driver_loaded", "state": "ok" if loaded else "error",
+                   "data": {"version": clean_text(module_version, 32),
+                            "open": "Open Kernel Module" in proc_version
+                            if proc_version else None}})
+    if module_version and library:
+        checks.append({"id": "version_match",
+                       "state": "ok" if module_version == library else "error",
+                       "data": {"module": clean_text(module_version, 32),
+                                "library": clean_text(library, 32)}})
+    kernels = installed_kernels(root)
+    running = has_nvidia_module(root, kernel)
+    checks.append({"id": "running_kernel",
+                   "state": "ok" if running else "error",
+                   "data": {"kernel": clean_text(kernel, 100)}})
+    missing, no_headers = [], []
+    for other in kernels:
+        if other == kernel or has_nvidia_module(root, other):
+            continue
+        missing.append(other)
+        if not os.path.exists(os.path.join(root, "lib", "modules", other,
+                                           "build")):
+            no_headers.append(other)
+    checks.append({"id": "other_kernels",
+                   "state": "warning" if missing else "ok",
+                   "data": {"kernels": [k for k in kernels if k != kernel],
+                            "missing": missing,
+                            "headers_missing": no_headers}})
+    secure = secure_boot(root)
+    checks.append({"id": "secure_boot",
+                   "state": "warning" if secure and not loaded else "info",
+                   "data": {"enabled": secure}})
+    conflicts = [m for m in ("nouveau", "nvidiafb")
+                 if os.path.isdir(os.path.join(root, "sys", "module", m))]
+    checks.append({"id": "conflicts",
+                   "state": "warning" if conflicts else "ok",
+                   "data": {"modules": conflicts}})
+    return checks
+
+
 def run_smi():
     """(dict, None) from one `nvidia-smi -q -x`, or (None, error text)."""
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
