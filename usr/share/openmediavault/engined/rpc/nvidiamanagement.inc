@@ -136,12 +136,14 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 		$this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
 		$status = $this->readStatus();
 		$rows = [];
-		if (empty($status['gpus'])) {
-			return [["gpu" => "", "reading" => gettext("Monitoring"),
-				"label" => gettext("Monitoring"), "level" => 0, "text" => $this->problemText($status),
-				"warn" => 0]];
-		}
 		$noReading = gettext("No reading");
+		if (empty($status['gpus'])) {
+			// The problem can quote nvidia-smi: keep it out of the bar
+			// text, which goes through a template, and in a plain column.
+			$problem = $this->problemText($status);
+			return [["gpu" => "", "reading" => $problem, "label" => $problem,
+				"level" => 0, "text" => $noReading, "warn" => 0]];
+		}
 		$several = count($status['gpus']) > 1;
 		foreach ($status['gpus'] as $gpu) {
 			$label = sprintf(gettext("GPU %d"), $gpu['index'] ?? 0);
