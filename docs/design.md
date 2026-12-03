@@ -187,8 +187,8 @@ Input rules for every method: params validated against an `rpc.nvidiamanagement.
 | `getGpus` | none | `[{uuid, index, name, busid}]` | for selectors and tab titles |
 | `getOverview` | none | rows `{gpu, reading, label, level, text, warn}`: one bar per reading and GPU (load, memory, temperature as a share of the card's limit, power as a share of its limit, encoder, decoder, fan) | Overview tab and the summary widget, drawn with the workbench's `progressBar` cell; `warn` turns the temperature bar to the warning colour exactly when a notification would be sent |
 | `getGauges` | none | flat values for the first GPU: `load`, `memory` %, `temperature`, `power` %, `encoder`, `decoder` | dashboard gauges; `null` when no reading |
-| `getDetails` | none | rows `{gpu, group, property, value}` | Details tab: identity, versions, clocks, PCIe link (current and capable, shown like the qnap Expansion tab), power and limits, throttle reasons in words, ECC, compute mode, fan |
-| `getProcesses` | none | rows `{gpu, pid, program, file, container, project, memory}` | Programs tab and widget; program name length-limited |
+| `getDetails` | none | rows `{gpu, group, property, value}`, `value` a `shapeShifter` cell (`progressBar` with text, or `placeholder`) | Details tab: identity, versions, clocks, PCIe link (current and capable, shown like the qnap Expansion tab), power and limits, throttle reasons in words, ECC, compute mode, fan |
+| `getProcesses` | none | rows `{gpu, pid, program, file, container, project, memory, memorybar}` (`memorybar`: the program's share of the GPU memory as a `shapeShifter` bar) | Programs tab and widget; program name length-limited |
 | `getHealth` | none | rows `{check, state, detail}` with `state` in ok/warning/error/info | Health tab (section 4.4) |
 | `getEvents` | none | rows `{time, gpu, xid, meaning, text}` | recent Xid errors |
 
@@ -219,7 +219,7 @@ Navigation: **System › NVIDIA GPU** (`system.nvidiamanagement`, icon `mdi:expa
 | Tab | Component | Content |
 |-|-|-|
 | Overview | datatable, reload 5 s | one bar per reading (from `getOverview`). OMV 8 has no page type that shows dashboard widgets, so bars in a datatable are the closest built-in way to a visual page. |
-| Details | datatable, reload 5 s | GPU, group, property, value. Groups: Card, Driver, Load, Memory, Temperature, Power, Clocks, PCIe link, Video engines, Throttling. Throttle reasons in words ("Idle", "Power limit", "Too hot", "Thermal slowdown (hardware)"). |
+| Details | datatable, reload 5 s | GPU, group, property, value; the value is a `shapeShifter` cell, so readings with a level (load, memory used, temperature, fan, power drawn, clock speeds, video engines) are bars and the rest plain text. Groups: Card, Driver, Load, Memory, Temperature, Power, Clocks, PCIe link, Video engines, Throttling. Throttle reasons in words ("Idle", "Power limit", "Too hot", "Thermal slowdown (hardware)"). |
 | Programs | datatable, reload 5 s | program, runs in (container, or "Host" with its service), compose project, GPU memory, GPU, PID |
 | Health | datatable, reload 60 s | the checks of 4.4, each with a coloured state and a one-line fix in plain words |
 | GPU errors | datatable, reload 30 s | recent Xid errors of this boot: time, GPU, number, kind, meaning, kernel message |

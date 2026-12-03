@@ -231,15 +231,18 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 		if (empty($status['gpus'])) {
 			return [["gpu" => "", "group" => gettext("Monitoring"),
 				"property" => gettext("State"),
-				"value" => $this->problemText($status)]];
+				"value" => self::cell(null, $this->problemText($status))]];
 		}
 		$driverCheck = $this->check($status, "driver_loaded");
 		foreach ($status['gpus'] as $gpu) {
 			$label = sprintf(gettext("GPU %d"), $gpu['index'] ?? 0);
-			$add = function($group, $property, $value) use (&$rows, $label) {
+			// With a level (0-100) the value is drawn as a bar.
+			$add = function($group, $property, $value, $level = null)
+					use (&$rows, $label) {
 				if ($value !== null && $value !== "") {
 					$rows[] = ["gpu" => $label, "group" => $group,
-						"property" => $property, "value" => (string)$value];
+						"property" => $property,
+						"value" => self::cell($level, (string)$value)];
 				}
 			};
 			$card = gettext("Card");
@@ -267,17 +270,20 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 
 			$load = gettext("Load");
 			$use = $gpu['utilization'] ?? [];
-			$add($load, gettext("GPU"), self::unit($use['gpu'] ?? null, "%"));
+			$add($load, gettext("GPU"), self::unit($use['gpu'] ?? null, "%"),
+				$use['gpu'] ?? null);
 			$add($load, gettext("Memory controller"),
-				self::unit($use['memory'] ?? null, "%"));
+				self::unit($use['memory'] ?? null, "%"), $use['memory'] ?? null);
 			$add($load, gettext("Performance state"),
 				self::pstate($gpu['pstate'] ?? null));
 			$add($load, gettext("Programs using the GPU"),
 				count($gpu['processes'] ?? []));
 
 			$video = gettext("Video engines");
-			$add($video, gettext("Encoder (NVENC)"), self::unit($use['encoder'] ?? null, "%"));
-			$add($video, gettext("Decoder (NVDEC)"), self::unit($use['decoder'] ?? null, "%"));
+			$add($video, gettext("Encoder (NVENC)"), self::unit($use['encoder'] ?? null, "%"),
+				$use['encoder'] ?? null);
+			$add($video, gettext("Decoder (NVDEC)"), self::unit($use['decoder'] ?? null, "%"),
+				$use['decoder'] ?? null);
 			$enc = $gpu['encoder'] ?? [];
 			if (is_numeric($enc['sessions'] ?? null) && $enc['sessions'] > 0) {
 				$add($video, gettext("Encoding sessions"), sprintf(
@@ -288,23 +294,30 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 			$memory = gettext("Memory");
 			$mem = $gpu['memory'] ?? [];
 			$add($memory, gettext("Used"), self::memoryText($mem['used'] ?? null,
-				$mem['total'] ?? null));
+				$mem['total'] ?? null),
+				self::percent($mem['used'] ?? null, $mem['total'] ?? null));
 			$add($memory, gettext("Reserved by the driver"),
 				self::mib($mem['reserved'] ?? null));
 
 			$heat = gettext("Temperature");
 			$temp = $gpu['temperature'] ?? [];
-			$add($heat, gettext("GPU"), self::unit($temp['gpu'] ?? null, "°C", 0));
+			$add($heat, gettext("GPU"), self::unit($temp['gpu'] ?? null, "°C", 0),
+				$this->temperatureBar($temp)[0]);
 			$add($heat, gettext("Memory"), self::unit($temp['memory'] ?? null, "°C", 0));
 			$add($heat, gettext("Warning"), $this->temperatureText($temp));
 			$add($heat, gettext("Fan aims for"), self::unit($temp['target'] ?? null, "°C", 0));
 			$add($heat, gettext("Slows down at"), self::unit($temp['slowdown'] ?? null, "°C", 0));
 			$add($heat, gettext("Shuts down at"), self::unit($temp['shutdown'] ?? null, "°C", 0));
-			$add($heat, gettext("Fan"), self::unit($gpu['fan'] ?? null, "%"));
+			$add($heat, gettext("Fan"), self::unit($gpu['fan'] ?? null, "%"),
+				$gpu['fan'] ?? null);
 
 			$powerGroup = gettext("Power");
 			$power = $gpu['power'] ?? [];
-			$add($powerGroup, gettext("Drawing now"), self::unit($power['draw'] ?? null, "W", 1));
+			$add($powerGroup, gettext("Drawing now"), is_numeric($power['limit'] ?? null) ?
+				sprintf(gettext("%s of %s"), self::unit($power['draw'] ?? null, "W", 1),
+					self::unit($power['limit'], "W", 0)) :
+				self::unit($power['draw'] ?? null, "W", 1),
+				self::percent($power['draw'] ?? null, $power['limit'] ?? null));
 			$add($powerGroup, gettext("Limit"), self::unit($power['limit'] ?? null, "W", 0));
 			$add($powerGroup, gettext("Default limit"), self::unit($power['default'] ?? null, "W", 0));
 			if (is_numeric($power['min'] ?? null) && is_numeric($power['max'] ?? null)) {
@@ -320,7 +333,8 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 					"memory" => gettext("Memory"),
 					"video" => gettext("Video")] as $key => $name) {
 				$add($clocks, $name, self::clockText($now[$key] ?? null,
-					$max[$key] ?? null));
+					$max[$key] ?? null),
+					self::percent($now[$key] ?? null, $max[$key] ?? null));
 			}
 
 			$link = gettext("PCIe link");
@@ -409,7 +423,12 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 					"container" => $where,
 					"project" => $known['project'] ?? "",
 					"memory" => self::mib($process['memory'] ?? null) ?:
-						gettext("Not reported")
+						gettext("Not reported"),
+					"memorybar" => self::cell(self::percent(
+						$process['memory'] ?? null,
+						$gpu['memory']['total'] ?? null),
+						self::mib($process['memory'] ?? null) ?:
+							gettext("Not reported"))
 				];
 			}
 		}
@@ -677,6 +696,21 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 			$value = round($value, $decimals);
 		}
 		return $unit === "%" ? "{$value} %" : "{$value} {$unit}";
+	}
+
+	/**
+	 * A cell of a shapeShifter column: a bar with its text when the level
+	 * is known, else plain text. Both are shown by Angular data binding,
+	 * not through a template, so any text is safe here and shown as is.
+	 */
+	private static function cell($level, $text)
+	{
+		if (is_numeric($level)) {
+			return ["type" => "progressBar",
+				"value" => max(0, min(100, round($level, 1))),
+				"text" => $text];
+		}
+		return ["type" => "placeholder", "value" => $text];
 	}
 
 	private static function percent($part, $whole)

@@ -61,9 +61,12 @@ data:
             - name: _("Property")
               prop: property
               flexGrow: 2
+            # A bar for readings with a level, plain text for the rest.
             - name: _("Value")
               prop: value
               flexGrow: 3
+              sortable: false
+              cellTemplateName: shapeShifter
       # Program and container names are untrusted text: plain columns only.
       - type: datatable
         label: _("Programs")
@@ -90,8 +93,10 @@ data:
               prop: project
               flexGrow: 2
             - name: _("GPU memory")
-              prop: memory
-              flexGrow: 1
+              prop: memorybar
+              sortable: false
+              cellTemplateName: shapeShifter
+              flexGrow: 2
             - name: _("GPU")
               prop: gpu
               flexGrow: 1
