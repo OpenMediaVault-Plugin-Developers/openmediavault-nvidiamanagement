@@ -1,0 +1,266 @@
+#!/usr/bin/python3
+#
+# This file is part of openmediavault-nvidiamanagement.
+#
+# openmediavault-nvidiamanagement is free software: you can redistribute it
+# and/or modify it under the terms of the GNU General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or any later version.
+#
+# openmediavault-nvidiamanagement is distributed in the hope that it will be
+# useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
+# Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with openmediavault-nvidiamanagement. If not, see
+# <http://www.gnu.org/licenses/>.
+"""nvidiamgmtd: watches NVIDIA GPUs for openmediavault-nvidiamanagement.
+
+Reads one `nvidia-smi -q -x` per interval and the kernel log, and writes
+/run/nvidiamgmtd/status.json for the web UI. Runs as an unprivileged user
+and never changes the GPU.
+
+    nvidiamgmtd run          the daemon (systemd runs it)
+    nvidiamgmtd status       print the last status.json
+    nvidiamgmtd sample       take one reading now and print it
+"""
+
+import argparse
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+NVIDIA_SMI = "/usr/bin/nvidia-smi"
+SMI_TIMEOUT = 10
+SMI_MAX_OUTPUT = 4 * 2 ** 20
+MAX_TEXT = 200
+
+log = logging.getLogger("nvidiamgmtd")
+
+# Values nvidia-smi prints when it has no reading.
+_NO_VALUE = re.compile(r"^\[?(N/A|Not Supported|Unknown Error|Insufficient "
+                       r"Permissions|Not Available|GPU requires reset)\]?$"
+                       r"|^Requested functionality has been deprecated",
+                       re.IGNORECASE)
+_NUMBER = re.compile(r"^\s*(-?\d+(?:\.\d+)?)")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def clean_text(value, limit=MAX_TEXT):
+    """Untrusted text (process names, kernel log lines) as one plain line:
+    control characters become a space, and it is cut to `limit`."""
+    if value is None:
+        return None
+    text = _CONTROL.sub(" ", str(value)).strip()
+    return text[:limit]
+
+
+def number(text):
+    """The leading number of "43.17 C", "70.00 W", "8x" or "30 %", or None
+    for N/A and anything else that is not a reading."""
+    if text is None:
+        return None
+    match = _NUMBER.match(text)
+    if not match:
+        return None
+    value = float(match.group(1))
+    return int(value) if value.is_integer() else value
+
+
+def _text(element, *paths):
+    """The first of `paths` under `element` that has a real value (newer
+    drivers renamed some tags, so callers list the new name first)."""
+    for path in paths:
+        found = element.find(path)
+        if found is None or found.text is None:
+            continue
+        text = found.text.strip()
+        if text and not _NO_VALUE.match(text):
+            return text
+    return None
+
+
+def _num(element, *paths):
+    return number(_text(element, *paths))
+
+
+def _reasons(gpu):
+    """Active clock limits ("throttle reasons"), as short keys such as
+    gpu_idle or sw_power_cap. Drivers before R530 call them
+    clocks_throttle_reasons."""
+    keys = []
+    for tag in ("clocks_event_reasons", "clocks_throttle_reasons"):
+        group = gpu.find(tag)
+        if group is None:
+            continue
+        for child in group:
+            if (child.text or "").strip() != "Active":
+                continue
+            key = re.sub(r"^clocks_(event|throttle)_reason_", "", child.tag)
+            if re.fullmatch(r"[a-z0-9_]{1,64}", key):
+                keys.append(key)
+        break
+    return keys
+
+
+def _temperatures(gpu):
+    temp = _num(gpu, "temperature/gpu_temp")
+    result = {
+        "gpu": temp,
+        "memory": _num(gpu, "temperature/memory_temp"),
+        "target": _num(gpu, "temperature/gpu_target_temperature"),
+        # Older drivers: absolute thresholds.
+        "slowdown": _num(gpu, "temperature/gpu_temp_slow_threshold"),
+        "shutdown": _num(gpu, "temperature/gpu_temp_max_threshold"),
+        "max_operating": _num(gpu, "temperature/gpu_temp_max_gpu_threshold"),
+        # Newer drivers: how far the GPU is below its temperature limit
+        # (T.Limit), in degrees.
+        "limit_margin": _num(gpu, "temperature/gpu_temp_tlimit"),
+    }
+    return result
+
+
+def _process(info):
+    pid = number(_text(info, "pid"))
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    return {
+        "pid": pid,
+        "type": clean_text(_text(info, "type"), 8),
+        "name": clean_text(_text(info, "process_name")) or "",
+        "memory": _num(info, "used_memory"),
+    }
+
+
+def _gpu(index, gpu):
+    def sub(group, keys):
+        return {key: _num(gpu, "%s/%s" % (group, tag)) for key, tag in keys}
+
+    link = "pci/pci_gpu_link_info/"
+    processes = [p for p in map(_process, gpu.findall(
+        "processes/process_info")) if p]
+    return {
+        "index": index,
+        "uuid": _text(gpu, "uuid"),
+        "name": clean_text(_text(gpu, "product_name")),
+        "brand": clean_text(_text(gpu, "product_brand")),
+        "architecture": clean_text(_text(gpu, "product_architecture")),
+        "serial": clean_text(_text(gpu, "serial"), 64),
+        "vbios": clean_text(_text(gpu, "vbios_version"), 64),
+        "bus_id": _text(gpu, "pci/pci_bus_id") or gpu.get("id"),
+        "gsp_firmware": clean_text(_text(gpu, "gsp_firmware_version"), 64),
+        "persistence": _text(gpu, "persistence_mode"),
+        "compute_mode": _text(gpu, "compute_mode"),
+        "display_active": _text(gpu, "display_active"),
+        "mig": _text(gpu, "mig_mode/current_mig"),
+        "ecc": {"current": _text(gpu, "ecc_mode/current_ecc"),
+                "pending": _text(gpu, "ecc_mode/pending_ecc")},
+        "pstate": _text(gpu, "performance_state"),
+        "fan": _num(gpu, "fan_speed"),
+        "recovery_action": clean_text(_text(gpu, "gpu_recovery_action"), 64),
+        "utilization": sub("utilization", [
+            ("gpu", "gpu_util"), ("memory", "memory_util"),
+            ("encoder", "encoder_util"), ("decoder", "decoder_util"),
+            ("jpeg", "jpeg_util"), ("ofa", "ofa_util")]),
+        "encoder": sub("encoder_stats", [
+            ("sessions", "session_count"), ("fps", "average_fps")]),
+        "memory": sub("fb_memory_usage", [
+            ("total", "total"), ("used", "used"), ("reserved", "reserved"),
+            ("free", "free")]),
+        "temperature": _temperatures(gpu),
+        "power": {
+            "draw": _num(gpu, "gpu_power_readings/instant_power_draw",
+                         "gpu_power_readings/power_draw",
+                         "power_readings/power_draw"),
+            "average": _num(gpu, "gpu_power_readings/average_power_draw"),
+            "limit": _num(gpu, "gpu_power_readings/current_power_limit",
+                          "power_readings/power_limit"),
+            "default": _num(gpu, "gpu_power_readings/default_power_limit",
+                            "power_readings/default_power_limit"),
+            "min": _num(gpu, "gpu_power_readings/min_power_limit",
+                        "power_readings/min_power_limit"),
+            "max": _num(gpu, "gpu_power_readings/max_power_limit",
+                        "power_readings/max_power_limit"),
+        },
+        "clocks": sub("clocks", [
+            ("graphics", "graphics_clock"), ("sm", "sm_clock"),
+            ("memory", "mem_clock"), ("video", "video_clock")]),
+        "max_clocks": sub("max_clocks", [
+            ("graphics", "graphics_clock"), ("sm", "sm_clock"),
+            ("memory", "mem_clock"), ("video", "video_clock")]),
+        "pcie": {
+            "gen": _num(gpu, link + "pcie_gen/current_link_gen"),
+            # What card and slot together allow; the card alone may do more.
+            "gen_max": _num(gpu, link + "pcie_gen/max_link_gen"),
+            "gen_card": _num(gpu, link + "pcie_gen/max_device_link_gen"),
+            "width": _num(gpu, link + "link_widths/current_link_width"),
+            "width_max": _num(gpu, link + "link_widths/max_link_width"),
+            "tx_kbs": _num(gpu, "pci/tx_util"),
+            "rx_kbs": _num(gpu, "pci/rx_util"),
+        },
+        "reasons": _reasons(gpu),
+        "processes": processes,
+    }
+
+
+def parse_smi(xml_text):
+    """`nvidia-smi -q -x` output as a dict: driver, cuda and gpus.
+    Raises ValueError if it is not nvidia-smi XML."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as e:
+        raise ValueError("nvidia-smi output is not XML: %s" % e)
+    if root.tag != "nvidia_smi_log":
+        raise ValueError("unexpected nvidia-smi output")
+    return {
+        # R595 deprecated driver_version and cuda_version.
+        "driver": clean_text(_text(root, "kmd_version", "driver_version"), 32),
+        "cuda": clean_text(_text(root, "cuda_umd_version", "cuda_version"), 32),
+        "gpus": [_gpu(i, g) for i, g in enumerate(root.findall("gpu"))],
+    }
+
+
+def run_smi():
+    """(dict, None) from one `nvidia-smi -q -x`, or (None, error text)."""
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    try:
+        proc = subprocess.run([NVIDIA_SMI, "-q", "-x"], capture_output=True,
+                              timeout=SMI_TIMEOUT, env=env, check=False)
+    except FileNotFoundError:
+        return None, "nvidia-smi is not installed"
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, clean_text("nvidia-smi did not answer: %s" % e)
+    if proc.returncode != 0:
+        message = (proc.stdout or proc.stderr or b"").decode(
+            "utf-8", "replace").strip().splitlines()
+        return None, clean_text(message[0] if message else
+                                "nvidia-smi failed (%d)" % proc.returncode)
+    if len(proc.stdout) > SMI_MAX_OUTPUT:
+        return None, "nvidia-smi output is too large"
+    try:
+        return parse_smi(proc.stdout), None
+    except ValueError as e:
+        return None, clean_text(str(e))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="nvidiamgmtd")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("sample", help="take one reading and print it as JSON")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if args.command == "sample":
+        data, error = run_smi()
+        json.dump(data if data else {"error": error}, sys.stdout, indent=1)
+        print()
+        return 0 if data else 1
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
