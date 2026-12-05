@@ -12,6 +12,7 @@ openmediavault-nvidiamanagement: an OpenMediaVault 8 plugin that shows and manag
 6. **No Linux knowledge needed in the UI**: plain words, clicks not free text.
 7. **The test NAS is shared and may be mid-change**: read its terminal before typing, start read-only, and ask the owner before installing anything or changing its configuration. Never touch the owner's production NAS.
 8. Run `make test` before every build.
+9. **Development happens in `nader-eloshaiker/omv-plugin-nvidiamanagement`.** Work on a branch there, open a pull request and let CI pass; never push to its `main`. The plugin is not in omv-extras; if it goes there, a fork gets one pull request per release, only with the owner's OK. Never create locale files (omv-extras makes them). The process and what omv-extras expects are in [MAINTAINING.md](https://github.com/nader-eloshaiker/omv-plugin-nvidiamanagement/blob/main/MAINTAINING.md).
 
 ## Layout
 
@@ -23,6 +24,8 @@ openmediavault-nvidiamanagement: an OpenMediaVault 8 plugin that shows and manag
 | `usr/share/openmediavault/` | datamodels, RPC (`NvidiaManagement`), engine module, workbench pages (System › NVIDIA GPU) and dashboard widgets |
 | `debian/` | packaging; units `nvidiamgmtd.service`, `nvidiamgmt-notify.path`/`.service` |
 | `docs/design.md` | the design |
+| `tools/` | `nas-deploy.sh` (test NAS install), `upstream-release.sh` (release branch for an omv-extras fork) |
+| `MAINTAINING.md` | pull requests, releases, and the omv-extras fork |
 
 ## Commands
 
