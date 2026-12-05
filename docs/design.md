@@ -216,8 +216,8 @@ All the "get" methods read `status.json` and treat it as stale after 3 intervals
 
 | Method | Notes |
 |-|-|
-| `getDriverPlan` | read-only: the cards and their generation, what is installed and where from, the recommended source and branch, what is in the way (in words), download size |
-| `installDriver {source}` | background task; `source` is the enum `nvidia` or `debian`; refuses if `getDriverPlan` lists anything in the way; runs `nvidiamgmt-driver install` (section 9) |
+| `getDriverPlan` | read-only: the cards and whether the one-click install supports them, what is installed and where from, what is in the way (in words), download size |
+| `installDriver` | background task, no parameters; refuses if `getDriverPlan` lists anything in the way; runs `nvidiamgmt-driver install` (section 9) |
 | `removeDriver` | background task; only for a driver this plugin installed |
 
 ## 7. Pages and widgets
@@ -280,56 +280,44 @@ k3s detects the NVIDIA runtime binaries at start and adds them to its containerd
 
 ## 9. Phase 4: install the driver with one click
 
-Owner decision 2026-12-06: phase 4 installs the driver from an official source when the owner clicks a button, instead of only explaining how. The plugin package itself still ships no driver and downloads nothing at install time; the button installs through apt, from NVIDIA's own repository or from Debian, the same packages a person would install by hand.
+Owner decisions, 2026-12-06:
+
+- Phase 4 installs the driver with one click, instead of only explaining how. It ships before any release: the plugin is not released until this works.
+- **NVIDIA's own package source only.** Debian's driver is not offered: its series (550 in Debian 13) does not support the newest cards (RTX 50), and phase 3 needs NVIDIA's source for the container toolkit anyway.
+- **Turing and newer cards only** (GTX 16, RTX 20 and later, and workstation cards from the T and RTX A series on). These all use NVIDIA's open kernel modules, so there is one install path, and the owner's test card is in this group. Older cards are not offered: NVIDIA is ending their support, and nobody here can test them.
+- **The plugin installs; it does not manage.** After the install, the driver is an ordinary set of Debian packages: OMV's Update Management updates it like everything else, so a change to OMV's update process needs no change here. No apt hold, no update button.
+- **NVIDIA owns its key.** The key comes from NVIDIA's `cuda-keyring` package, which NVIDIA updates through its own repository, not from a key shipped in this plugin.
+
+The plugin package itself still ships no driver and downloads nothing when it is installed. Everything happens only when the owner clicks, and the result is the same as a careful install by hand following NVIDIA's guide.
 
 ### What the button does
 
-1. **Look at the card.** Read every NVIDIA device in `/sys/bus/pci/devices/*` (vendor `0x10de`, display class `0x03xx`) and work out its generation from the PCI device ID:
-   - **Turing and newer** (GTX 16, RTX 20 and later, workstation cards from the T and RTX A series on): NVIDIA's open kernel modules. NVIDIA recommends them for these cards, and Blackwell (RTX 50) and newer work only with them.
-   - **Maxwell, Pascal and Volta** (GTX 900, GTX 10, Quadro M and P, Titan V): the proprietary modules, held on the last branch that supports them (NVIDIA has said this is the 580 branch).
-   - **Kepler and older**: not supported by any current driver. The plugin says so and offers nothing.
-   - Mixed cards that need different modules, or a card it cannot place: it says so and offers nothing.
+1. **Look at the cards.** Read every NVIDIA display device in `/sys/bus/pci/devices/*` (vendor `0x10de`, class `0x03xx`) and check its PCI device ID against the list of cards NVIDIA's open kernel modules support (source and licence: section 12). Any card not on the list (older cards, or one too new for the list in this plugin version): the Driver tab says the card is not supported by the one-click install, that a driver installed by hand still works with the monitoring tabs, and offers nothing.
 2. **Check that installing is safe**, and stop with plain words if not:
-   - a driver is already installed (from either source, or with NVIDIA's `.run` installer: `nvidia-smi` or `nvidia-uninstall` exists with no package owning it);
+   - a driver is already installed (any NVIDIA driver package, `cuda-keyring` or NVIDIA's repository already configured, or NVIDIA's `.run` installer: `nvidia-smi` or `nvidia-uninstall` exists with no package owning it);
    - apt or dpkg is busy, or OMV has unapplied changes;
    - not amd64;
-   - the running kernel or another installed kernel has no headers package available (for the Proxmox kernel this needs the Proxmox repository that OMV-Extras adds when it installs that kernel);
-   - Secure Boot is on (see below);
-   - not enough free space on the root file system (the driver and DKMS build take about 1 GB; figure to measure).
-3. **Show the plan and ask once.** A confirm dialog in plain words: which card, which driver branch and source, that it adds a package source (NVIDIA only), how many packages and how much will be downloaded, that it takes several minutes, and that a reboot is needed at the end.
+   - an installed kernel has no headers package available (for the Proxmox kernel this needs the Proxmox repository that OMV-Extras adds when it installs that kernel);
+   - Secure Boot is on (below);
+   - not enough free space on the root file system (figure to measure).
+3. **Show the plan and ask once.** A confirm dialog in plain words: which card, that it adds NVIDIA's package source, how much will be downloaded, that it takes several minutes, and that a restart is needed at the end.
 4. **Install as an OMV background task**, with its output in the task dialog, like OMV's own update dialog:
-   - for NVIDIA's repository: write the package source and the apt pinning (below);
-   - `apt-get update`, then install the packages (below) with `--no-install-recommends`;
-   - install the headers metapackage for the kernel flavour (`linux-headers-amd64` for Debian kernels, `proxmox-default-headers` for the Proxmox kernel) plus the exact headers for every installed kernel, so future kernels get headers and DKMS builds the module for them;
-   - make sure `nouveau` and `nvidiafb` are blacklisted (the driver packages usually ship a blacklist; the plugin adds its own file only if none is there), then `update-initramfs -u`;
-   - check that DKMS built the module for every installed kernel; if one is missing, say which and stop before suggesting a reboot.
-5. **Reboot when the owner says.** A "Reboot now" button that calls OMV's own reboot; never an automatic reboot. After the reboot the Health tab confirms the driver is loaded and matches.
+   - download one fixed version of `cuda-keyring` from NVIDIA's documented address, check its SHA-256 against the value in the plugin's code, and install it; it adds NVIDIA's key and package source, and NVIDIA keeps both up to date from then on (a checksum mismatch stops the install, nothing is changed);
+   - `apt-get update`, then install NVIDIA's headless driver with the open kernel modules, plus the video encode and decode libraries that Plex and Jellyfin need (exact packages: section 12);
+   - install the headers metapackage for the kernel flavour (`linux-headers-amd64` for Debian kernels, `proxmox-default-headers` for the Proxmox kernel) plus the exact headers for every installed kernel, so the driver is rebuilt for every future kernel;
+   - make sure `nouveau` and `nvidiafb` are blacklisted (the driver packages may ship a blacklist; the plugin adds its own file only if none is there), then `update-initramfs -u`;
+   - check that DKMS built the module for every installed kernel; if one is missing, say which and stop before suggesting a restart.
+5. **Restart when the owner says.** A "Reboot now" button that calls OMV's own reboot; never an automatic restart. After it, the Health tab confirms the driver is loaded and matches.
 
-**Remove driver** undoes only what the plugin did: it removes the packages it installed (recorded in `/var/lib/openmediavault-nvidiamanagement/driver.json`), the package source, the pinning and its blacklist file, runs `update-initramfs -u` and asks for a reboot. It never removes a driver it did not install; for those the Driver tab only describes what is installed and where it came from.
+**Remove driver** undoes only what the plugin did: it removes the packages it installed (recorded in `/var/lib/openmediavault-nvidiamanagement/driver.json`), `cuda-keyring` (which takes NVIDIA's key and source with it) and its own blacklist file, runs `update-initramfs -u` and asks for a restart. It never removes a driver it did not install; for those the Driver tab only describes what is installed and where it came from.
 
-### Sources
+**Removing the plugin** leaves the driver installed and working, with NVIDIA's package source in place, so it keeps getting updates through OMV like any other package. The plugin owns nothing that has to be cleaned up.
 
-| | NVIDIA's repository (default) | Debian non-free |
-|-|-|-|
-| Where | NVIDIA's CUDA repository for Debian 13 (`developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/`), the source the test NAS uses | Debian 13's `non-free` and `non-free-firmware` components |
-| Branch | current (620 on the test NAS); 580 held for Maxwell to Volta | 550 in trixie (to verify), updated only for security fixes |
-| Newest cards | yes | no: cards newer than the branch (for example RTX 50 on 550) do not work |
-| Container toolkit (phase 3) | same repository | not in Debian at all (section 12), so phase 3 needs NVIDIA's repository anyway |
-| Security updates | from NVIDIA, through OMV's normal Update Management | from Debian |
+### Updates
 
-The default is NVIDIA's repository: it covers every supported card, it is where phase 3's toolkit comes from, and it matches the test NAS. Debian is offered as the alternative when its branch supports the card.
-
-**Packages (headless, no desktop):**
-
-- NVIDIA's repository: the compute-only set from NVIDIA's driver installation guide (`nvidia-driver-cuda` with `nvidia-kernel-open-dkms`, or `nvidia-kernel-dkms` for Maxwell to Volta), plus the video encode and decode libraries, because NAS owners mostly want the card for transcoding (Jellyfin, Plex) and the container toolkit hands the host's libraries to containers. Exact names to check against NVIDIA's guide when this is built.
-- Debian: `nvidia-open-kernel-dkms` or `nvidia-kernel-dkms`, `nvidia-smi`, `libcuda1`, `libnvidia-encode1`, `nvidia-persistenced` and the GSP firmware (`firmware-nvidia-gsp`), without the desktop parts that `nvidia-driver` pulls in. To check on a clean system.
-
-**The NVIDIA package source, done safely:**
-
-- NVIDIA's signing key ships inside the plugin package (a public key, reviewable in the repository, not downloaded). Its fingerprint is pinned in the code and checked by a unit test. NVIDIA rotated this key once (2022); another rotation needs a plugin update, and until then apt refuses the repository, which the Driver tab reports.
-- The source is a deb822 file `/etc/apt/sources.list.d/openmediavault-nvidiamanagement.sources` with `Signed-By:` pointing at that key, so the key is trusted for this one repository only. No `cuda-keyring` package is downloaded or installed.
-- Apt pinning (`/etc/apt/preferences.d/openmediavault-nvidiamanagement`): everything from NVIDIA's repository at priority 100, so it can never replace a Debian package by accident, and only the driver packages at 500. For Maxwell to Volta, the driver is also held on the 580 branch (NVIDIA's own pinning package if the repository offers one for Debian 13, otherwise an apt preferences entry).
-- All three files are 0644 root. They are written by engined, not by salt, and only when the owner clicks; removing the plugin package removes them (the key with the package, the source and pinning files in `postrm`), so apt is never left pointing at a repository with no key. The driver itself stays installed and working, but gets no more updates from NVIDIA until it is removed or the repository is added another way; the README says so.
+- **Driver updates** come through OMV's Update Management, from NVIDIA's source. NVIDIA's packages move to each new driver series by themselves (to confirm in section 12). After a driver update the GPU does not work until the NAS restarts (the new files are on disk, the old module is still loaded); the Health tab already shows this as a version mismatch with "restart the NAS".
+- **Kernel updates**: the headers metapackage brings headers for each new kernel and DKMS rebuilds the driver. The Health tab checks every installed kernel and warns before a restart into one without a driver.
+- **End of support for a card**: one day a new NVIDIA series will drop today's oldest supported cards (Turing). A normal update could then install a driver that does not work with that card. Every install by hand has the same risk; the Health tab shows a driver that does not load. Not handled further for now.
 
 ### Secure Boot
 
@@ -337,23 +325,24 @@ DKMS signs the module with its own key (`/var/lib/dkms/mok.key`), but that key m
 
 ### How it is built
 
-- RPC methods (section 6): `getDriverPlan` (read-only: cards, generation, recommended source and branch, blockers in words), `installDriver {source}` and `removeDriver` (background tasks).
-- The only parameter is `source`, an enum (`nvidia` or `debian`). Everything else (packages, branch, file contents, URL, key) comes from the plugin's code and the detected hardware, never from the browser.
-- The work is done by a root helper, `/usr/sbin/nvidiamgmt-driver plan|install|remove`, started by engined with fixed arguments (each one through `escapeshellarg()`), so it can be unit-tested without OMV. It takes a lock, refuses to run twice, and writes its record to `/var/lib/openmediavault-nvidiamanagement/` (0700 root) only after a successful install.
+- RPC methods (section 6): `getDriverPlan` (read-only: cards, whether each is supported, what is installed and where from, anything in the way, in words), `installDriver` and `removeDriver` (background tasks). None takes a parameter: packages, URL, checksum and file contents come from the plugin's code and the detected hardware, never from the browser.
+- The work is done by a root helper, `/usr/sbin/nvidiamgmt-driver plan|install|remove`, started by engined with fixed arguments (each one through `escapeshellarg()`), so it can be unit-tested without OMV. It takes a lock, refuses to run twice, downloads only into a directory it creates with `mktemp -d` under `/var/cache/openmediavault-nvidiamanagement/` (0700 root, removed afterwards), and writes its record to `/var/lib/openmediavault-nvidiamanagement/` (0700 root) only after a successful install.
 - The monitoring daemon stays as it is: unprivileged, never changes anything.
 
 ### Limits to say plainly
 
+- **Only GTX 16, RTX 20 and newer.** Older cards need a driver installed by hand; monitoring still works with it.
 - **Secure Boot** needs the console once, or Secure Boot off.
 - **A driver installed another way** (by hand, with the `.run` installer, or with `cuda-keyring` as on the test NAS) is left alone: the plugin shows it and does not install over it or remove it.
 - **The Proxmox kernel** needs Proxmox's headers, from the repository OMV-Extras adds with that kernel; without it the plugin refuses rather than leaving a kernel with no driver.
-- **Updates** come through OMV's normal Update Management. A driver update needs a reboot to take effect; until then the Health tab shows the version mismatch (section 4.4), and a new kernel without a built module shows up there before the reboot.
-- **Needs internet access** to NVIDIA's or Debian's servers at the moment of the click.
+- **Driver updates need a restart**, as with any driver; the Health tab says when.
+- **Needs internet access** to NVIDIA's servers at the moment of the click.
+- **A new `cuda-keyring` version** does not need a plugin update for existing installs (NVIDIA updates it through its source), but if NVIDIA removes the fixed version the plugin downloads, new installs fail with a clear message until the plugin is updated.
 - **Cannot be tested on the test NAS without removing its existing driver** (section 13).
 
 ### OMV-Extras
 
-Adding a package source from a plugin is the one part OMV-Extras might not want: openmediavault-omvextrasorg already manages extra repositories (Docker, Proxmox kernel), and Aaron may prefer the NVIDIA repository to be a switch there, with this plugin only installing packages. That question is in the same draft for Aaron; the design works either way, since the helper only needs to know whether the repository is configured.
+Adding NVIDIA's package source from a plugin is the one part OMV-Extras might not want: openmediavault-omvextrasorg already manages extra repositories (Docker, Proxmox kernel), and Aaron may prefer the NVIDIA repository to be a switch there, with this plugin only installing packages. That question is in the draft for Aaron; the design works either way, since the helper only needs to know whether the repository is configured.
 
 ## 10. Honest limits (to say in the README and the UI)
 
@@ -388,10 +377,10 @@ From day one, per the owner's standard:
 | Fan speed through NVML without X on driver 620 | API exists (R515+); headless on this card unverified. Test with the owner's OK (it changes the hardware) and restore automatic control afterwards. |
 | MPS memory limits (per-client, and v3 per-cgroup) on the RTX 2000 Ada | Documented for Volta+ and CUDA 13.4+; consumer and workstation support unverified. Test with the owner's OK (starts the MPS daemon, changes compute mode). |
 | `nvidia-smi` as a non-root user lists all GPU processes | to test in phase 1 (needs a GPU workload running) |
-| Phase 4 package names for a headless driver with NVENC and NVDEC, from NVIDIA's repository and from Debian | to check on a clean Debian 13 system (a VM is enough for the package set, not for the driver) |
-| PCI device ID to generation | needs a source with a licence that allows reuse; NVIDIA's open-gpu-kernel-modules README (MIT/GPL) lists every card the open modules support, which covers Turing and newer; for older cards, to find |
-| 580 as the last branch for Maxwell, Pascal and Volta, and how to hold it on Debian 13 | NVIDIA announcement; pinning package for Debian 13 to check |
-| Debian 13's driver branch | 550 expected; to check |
+| Phase 4 package names for a headless driver with NVENC and NVDEC, from NVIDIA's repository | to check against NVIDIA's driver installation guide, then on a clean Debian 13 system (a VM is enough for the package set, not for the driver) |
+| Phase 4 list of cards the open kernel modules support, by PCI device ID | needs a source with a licence that allows reuse; NVIDIA's open-gpu-kernel-modules README lists them; licence to check |
+| Phase 4 `cuda-keyring` for Debian 13: address, version, SHA-256, what it installs (key, source, any apt pinning) | to check |
+| Phase 4: NVIDIA's packages move to each new driver series by themselves | believed so; to check |
 | Locked clocks supported on the test card | `-lgc` is Volta+, `-lmc` Ampere+, both root and lost at reboot; `-ac` (application clocks) is deprecated, so not used. Setting is phase 2, with the owner's OK. |
 
 ## 13. Test plan on the test NAS
@@ -439,5 +428,5 @@ The test NAS is shared with another session that is migrating it; check its stat
 3. Daemon unprivileged (`DynamicUser`), falling back to root only if process visibility needs it: OK?
 4. Menu place: System › NVIDIA GPU, or under Diagnostics?
 5. Monitoring on by default after install (`enable: true`)?
-6. Phase 4: NVIDIA's repository as the default source, with Debian as the alternative?
-7. Phase 4 before phase 3? Containers need a driver first, so the driver button may help more people sooner.
+6. Phase 4 source: answered 2026-12-06, NVIDIA's source only (section 9).
+7. Phase order: answered 2026-12-06, phase 4 is built next, and nothing is released until it ships.
