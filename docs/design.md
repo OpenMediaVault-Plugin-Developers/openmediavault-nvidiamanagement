@@ -24,7 +24,7 @@ What I would not repeat:
 - `debian/postinst` runs `chmod +x /usr/local/bin/nvidia-collectd-gpu` under `set -e`, but the script ships in `/usr/bin` since the "move bin" commit. Unless I misread it, a fresh install fails in postinst. Worth telling the author.
 - It writes `/etc/collectd/collectd.conf.d/` directly instead of through OMV's collectd salt state.
 
-**Recommendation: propose working together, and do not build history graphs in phase 1.** Graphs are the one thing it does that we do not, and two plugins drawing the same RRD graphs would confuse users. The offer: we keep their plugin's scope (history graphs) and fix the issues above in a pull request to their repo, or, if they prefer, they fold the graphs into this plugin with credit. Either way they need to add a LICENSE file first. Until they answer, phase 1 ships no RRD graphs and uses different widget IDs and collectd names, so both can be installed side by side. A draft message is in appendix B; I will not send anything.
+**Recommendation: propose working together, and do not build history graphs in phase 1.** Graphs are the one thing it does that we do not, and two plugins drawing the same RRD graphs would confuse users. The offer: we keep their plugin's scope (history graphs) and fix the issues above in a pull request to their repo, or, if they prefer, they fold the graphs into this plugin with credit. Either way they need to add a LICENSE file first. Until they answer, phase 1 ships no RRD graphs and uses different widget IDs and collectd names, so both can be installed side by side. A draft message is kept outside the repository until the owner decides to send it.
 
 ## 3. Facts from the test NAS (read-only, 2026-12-04)
 
@@ -272,7 +272,7 @@ So the plugin:
 
 `--gpus all` and compose's `deploy.resources.reservations.devices` with `driver: nvidia` keep working without `daemon.json` changes too: on Docker 29.2 and later through CDI, before that through the toolkit's prestart hook.
 
-What this leaves out: `runtime: nvidia` and `default-runtime: nvidia`. `nvidia-ctk runtime configure --runtime=docker` adds `"runtimes": {"nvidia": ...}` to `daemon.json` (and `default-runtime` with `--nvidia-set-as-default`); it has no drop-in option for Docker (drop-ins are for containerd and CRI-O only). Some images' docs still ask for them. If that turns out to matter, the clean fix is in compose, not here: a compose option (or a hook other plugins can fill) that adds the `nvidia` runtime to the `daemon.json` compose writes. Draft question for Aaron in appendix A.
+What this leaves out: `runtime: nvidia` and `default-runtime: nvidia`. `nvidia-ctk runtime configure --runtime=docker` adds `"runtimes": {"nvidia": ...}` to `daemon.json` (and `default-runtime` with `--nvidia-set-as-default`); it has no drop-in option for Docker (drop-ins are for containerd and CRI-O only). Some images' docs still ask for them. If that turns out to matter, the clean fix is in compose, not here: a compose option (or a hook other plugins can fill) that adds the `nvidia` runtime to the `daemon.json` compose writes. A question for Aaron (OMV-Extras) is drafted, kept outside the repository until the owner sends it.
 
 ### k3s via openmediavault-k8s (later)
 
@@ -353,7 +353,7 @@ DKMS signs the module with its own key (`/var/lib/dkms/mok.key`), but that key m
 
 ### OMV-Extras
 
-Adding a package source from a plugin is the one part OMV-Extras might not want: openmediavault-omvextrasorg already manages extra repositories (Docker, Proxmox kernel), and Aaron may prefer the NVIDIA repository to be a switch there, with this plugin only installing packages. The question is in appendix A; the design works either way, since the helper only needs to know whether the repository is configured.
+Adding a package source from a plugin is the one part OMV-Extras might not want: openmediavault-omvextrasorg already manages extra repositories (Docker, Proxmox kernel), and Aaron may prefer the NVIDIA repository to be a switch there, with this plugin only installing packages. That question is in the same draft for Aaron; the design works either way, since the helper only needs to know whether the repository is configured.
 
 ## 10. Honest limits (to say in the README and the UI)
 
@@ -435,7 +435,7 @@ The test NAS is shared with another session that is migrating it; check its stat
 ## 15. Open questions for the owner
 
 1. Package name `openmediavault-nvidiamanagement` (from the repo name). OK, or something shorter such as `openmediavault-nvidia`?
-2. nvidiastats: OK to propose working together (appendix B), and to skip history graphs in phase 1?
+2. nvidiastats: OK to propose working together, and to skip history graphs in phase 1?
 3. Daemon unprivileged (`DynamicUser`), falling back to root only if process visibility needs it: OK?
 4. Menu place: System › NVIDIA GPU, or under Diagnostics?
 5. Monitoring on by default after install (`enable: true`)?
