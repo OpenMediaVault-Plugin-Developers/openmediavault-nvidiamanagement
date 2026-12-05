@@ -4,7 +4,7 @@ An [openmediavault](https://www.openmediavault.org/) 8 plugin that shows what yo
 
 It works with any NVIDIA card the driver supports, in any box, not only QNAP models.
 
-> **Status:** in development (phase 1: status and visibility). Not in OMV-Extras yet.
+> **Status:** first release (phase 1: status and visibility). Not in OMV-Extras. Email notifications are built but not yet tested on real hardware.
 
 ## What you get
 
@@ -28,11 +28,11 @@ It works with any NVIDIA card the driver supports, in any box, not only QNAP mod
 ## Requirements
 
 - openmediavault 8.
-- An NVIDIA card with the NVIDIA driver installed and working (`nvidia-smi` must work). The plugin does not install drivers.
+- An NVIDIA card with the NVIDIA driver installed and working (`nvidia-smi` must work). The plugin does not install drivers yet. Without a card or driver it does no harm: the pages say what is missing.
 
 ## Install
 
-Until the plugin is in OMV-Extras, install the `.deb` from a shell on the NAS:
+The plugin is not in OMV-Extras. Download the `.deb` from the [latest release](https://github.com/nader-eloshaiker/omv-plugin-nvidiamanagement/releases/latest), copy it to the NAS and install it from a shell there:
 
 ```sh
 apt install ./openmediavault-nvidiamanagement_8.0.0_all.deb
@@ -49,7 +49,7 @@ Being honest about the limits of the NVIDIA driver on a NAS without a screen:
 - **Readings every few seconds** (5 to 60, your choice), so very short spikes in between are not seen.
 - **No history graphs** yet.
 
-Later phases (not built yet) may add the settings the driver allows without a desktop (power limit, persistence mode, compute mode), help with giving containers a GPU, and a button that installs the driver from NVIDIA's or Debian's official packages. See [docs/design.md](docs/design.md).
+Later phases (not built yet) may add the settings the driver allows without a desktop (power limit, persistence mode, compute mode), help with giving containers a GPU, and a button that installs the driver from NVIDIA's or Debian's official packages. See the [design](https://github.com/nader-eloshaiker/omv-plugin-nvidiamanagement/blob/main/docs/design.md).
 
 ## Security
 
@@ -59,4 +59,4 @@ Later phases (not built yet) may add the settings the driver allows without a de
 
 ## Licence
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+GPL-3.0-or-later. See [LICENSE](https://github.com/nader-eloshaiker/omv-plugin-nvidiamanagement/blob/main/LICENSE).
