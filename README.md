@@ -49,7 +49,7 @@ Being honest about the limits of the NVIDIA driver on a NAS without a screen:
 - **Readings every few seconds** (5 to 60, your choice), so very short spikes in between are not seen.
 - **No history graphs** yet.
 
-Later phases (not built yet) may add the settings the driver allows without a desktop (power limit, persistence mode, compute mode), and help with giving containers a GPU. See [docs/design.md](docs/design.md).
+Later phases (not built yet) may add the settings the driver allows without a desktop (power limit, persistence mode, compute mode), help with giving containers a GPU, and a button that installs the driver from NVIDIA's or Debian's official packages. See [docs/design.md](docs/design.md).
 
 ## Security
 
