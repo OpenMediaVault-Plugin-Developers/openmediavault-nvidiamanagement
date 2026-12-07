@@ -61,6 +61,9 @@ SENDMAIL = "/usr/sbin/sendmail"
 NVIDIA_SMI = "/usr/bin/nvidia-smi"
 STATUS_VERSION = 1
 CHECK_SECONDS = 600
+# dpkg rewrites this file after every package change, so a changed time
+# means a driver, kernel or headers package may have come or gone.
+DPKG_STATUS = "/var/lib/dpkg/status"
 MAX_XIDS = 50
 XID_REPEAT_SECONDS = 3600
 COOL_SECONDS = 300
@@ -475,6 +478,15 @@ def driver_checks(kernel, root="/", smi_driver=None):
     proc_version = _read(os.path.join(root, "proc", "driver", "nvidia",
                                       "version")) or ""
     library = smi_driver or library_version(root)
+    kernels = installed_kernels(root)
+    running = has_nvidia_module(root, kernel)
+    if not (library or running or
+            any(has_nvidia_module(root, k) for k in kernels)):
+        # No NVIDIA driver at all (not yet installed, or just removed and
+        # still loaded until the restart): one plain row instead of a list
+        # of failures, and nothing for the notifications to report.
+        return [{"id": "driver_installed", "state": "warning",
+                 "data": {"loaded": loaded}}]
     checks.append({"id": "driver_loaded", "state": "ok" if loaded else "error",
                    "data": {"version": clean_text(module_version, 32),
                             "open": "Open Kernel Module" in proc_version
@@ -484,8 +496,6 @@ def driver_checks(kernel, root="/", smi_driver=None):
                        "state": "ok" if module_version == library else "error",
                        "data": {"module": clean_text(module_version, 32),
                                 "library": clean_text(library, 32)}})
-    kernels = installed_kernels(root)
-    running = has_nvidia_module(root, kernel)
     checks.append({"id": "running_kernel",
                    "state": "ok" if running else "error",
                    "data": {"kernel": clean_text(kernel, 100)}})
@@ -519,6 +529,67 @@ _stuck = None
 
 def run_smi():
     """(dict, None) from one `nvidia-smi -q -x`, or (None, error text).
+    Each GPU also gets "recent": the highest and average use over the
+    driver's last samples (see parse_samples), or {} if they cannot be
+    read."""
+    stdout, error = _smi("-q", "-x")
+    if error:
+        return None, error
+    try:
+        data = parse_smi(stdout)
+    except ValueError as e:
+        return None, clean_text(str(e))
+    text, error = _smi("-q", "-d", "UTILIZATION")
+    samples = parse_samples(text.decode("utf-8", "replace")) if text else {}
+    for gpu in data["gpus"]:
+        gpu["recent"] = samples.get((gpu["bus_id"] or "").upper(), {})
+    return data, None
+
+
+_SAMPLE_GPU = re.compile(r"^GPU ([0-9A-Fa-f]{4,8}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}"
+                         r"\.[0-7])\s*$")
+_SAMPLES = re.compile(r"^    (GPU|ENC|DEC|\S+) Utilization Samples\s*$")
+_SAMPLE_VALUE = re.compile(r"^        (Duration|Max|Avg)\s*:\s*(.*)$")
+_SAMPLE_GROUPS = {"GPU": "gpu", "ENC": "encoder", "DEC": "decoder"}
+
+
+def parse_samples(text):
+    """From `nvidia-smi -q -d UTILIZATION` (text; the XML report has no
+    samples): per GPU bus ID, the highest and average use of the GPU and
+    of the video encoder and decoder over the driver's recent samples,
+    about the last 14 seconds. A single reading misses work done in short
+    bursts, such as Plex transcoding a few seconds ahead and then waiting:
+    {"00000000:01:00.0": {"seconds": 14.0, "gpu": {"max": 16, "avg": 1},
+    "encoder": {...}, "decoder": {...}}}."""
+    result, gpu, group = {}, None, None
+    for line in text.splitlines():
+        match = _SAMPLE_GPU.match(line)
+        if match:
+            gpu = result.setdefault(match.group(1).upper(), {})
+            group = None
+            continue
+        match = _SAMPLES.match(line)
+        if match:
+            group = _SAMPLE_GROUPS.get(match.group(1))
+            continue
+        if line.startswith("    ") and not line.startswith("        "):
+            group = None
+            continue
+        match = _SAMPLE_VALUE.match(line)
+        if not (match and gpu is not None and group):
+            continue
+        value = number(match.group(2))
+        if value is None:
+            continue
+        if match.group(1) == "Duration":
+            gpu["seconds"] = value
+        else:
+            gpu.setdefault(group, {})[match.group(1).lower()] = value
+    return result
+
+
+def _smi(*args):
+    """(stdout bytes, None) from one nvidia-smi call, or (None, error text).
     nvidia-smi can hang in the kernel when the GPU stops answering, and
     then cannot be killed: it is left behind, and no second one is started
     while it lives, so the daemon keeps running and reports the GPU."""
@@ -531,7 +602,7 @@ def run_smi():
         return None, "nvidia-smi is not installed"
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
     try:
-        child = subprocess.Popen([NVIDIA_SMI, "-q", "-x"],
+        child = subprocess.Popen([NVIDIA_SMI] + list(args),
                                  stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, env=env)
@@ -559,10 +630,7 @@ def run_smi():
                                 "nvidia-smi failed (%d)" % proc.returncode)
     if len(proc.stdout) > SMI_MAX_OUTPUT:
         return None, "nvidia-smi output is too large"
-    try:
-        return parse_smi(proc.stdout), None
-    except ValueError as e:
-        return None, clean_text(str(e))
+    return proc.stdout, None
 
 
 def load_config(path=CONFIG_FILE):
@@ -952,6 +1020,21 @@ def load_state(path=STATE_FILE):
         return {}
 
 
+def packages_stamp(path=DPKG_STATUS):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def checks_due(now, checked, error, last_error, stamp, last_stamp):
+    """Run the driver checks every CHECK_SECONDS, and at once when the
+    reading's error or the installed packages change (Install driver,
+    Remove driver, a kernel update)."""
+    return (now - checked >= CHECK_SECONDS or error != last_error or
+            stamp != last_stamp)
+
+
 def run(config_path=CONFIG_FILE):
     config = load_config(config_path)
     stop = threading.Event()
@@ -962,14 +1045,16 @@ def run(config_path=CONFIG_FILE):
     notifier = Notifier(config, load_state(), boot_id(),
                         time.time_ns() // 1000)
     kernel = os.uname().release
-    checks, checked, last_error = [], 0, "unset"
+    checks, checked, last_error, last_stamp = [], 0, "unset", None
     log.info("Watching NVIDIA GPUs every %d s", config["interval"])
     while not stop.is_set():
         now = time.time()
         status = collect(config)
-        if now - checked >= CHECK_SECONDS or status["error"] != last_error:
+        stamp = packages_stamp()
+        if checks_due(now, checked, status["error"], last_error, stamp,
+                      last_stamp):
             checks = driver_checks(kernel, "/", smi_driver=status["driver"])
-            checked, last_error = now, status["error"]
+            checked, last_error, last_stamp = now, status["error"], stamp
         status["checks"] = checks + extra_checks(status)
         status["xids"] = name_xid_gpus(follower.recent(), status["gpus"])
         try:

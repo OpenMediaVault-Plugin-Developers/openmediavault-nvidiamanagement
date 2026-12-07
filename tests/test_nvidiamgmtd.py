@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -289,10 +290,36 @@ class DriverChecks(unittest.TestCase):
 
     def test_running_kernel_without_module(self):
         self.kernel(self.RUNNING, module=False)
+        self.put("usr/lib/x86_64-linux-gnu/libnvidia-ml.so.620.70.10")
         checks = self.by_id()
         self.assertEqual(checks["driver_loaded"]["state"], "error")
         self.assertEqual(checks["running_kernel"]["state"], "error")
         self.assertNotIn("version_match", checks)
+
+    def test_no_driver_installed(self):
+        # A NAS before Install driver: one plain row, not a list of
+        # failures, even with nouveau loaded.
+        self.kernel(self.RUNNING, module=False)
+        self.kernel(self.OTHER, module=False)
+        self.put("sys/module/nouveau/refcnt", "0\n")
+        checks = nv.driver_checks(self.RUNNING, self.root)
+        self.assertEqual(checks, [{"id": "driver_installed",
+                                   "state": "warning",
+                                   "data": {"loaded": False}}])
+
+    def test_removed_but_still_loaded(self):
+        self.kernel(self.RUNNING, module=False)
+        self.loaded()
+        checks = nv.driver_checks(self.RUNNING, self.root)
+        self.assertEqual([c["id"] for c in checks], ["driver_installed"])
+        self.assertTrue(checks[0]["data"]["loaded"])
+
+    def test_module_for_another_kernel_counts_as_installed(self):
+        self.kernel(self.RUNNING, module=False)
+        self.kernel(self.OTHER)
+        checks = self.by_id()
+        self.assertNotIn("driver_installed", checks)
+        self.assertEqual(checks["running_kernel"]["state"], "error")
 
     def test_version_mismatch_after_upgrade(self):
         self.kernel(self.RUNNING)
@@ -302,6 +329,7 @@ class DriverChecks(unittest.TestCase):
 
     def test_secure_boot_and_conflicts(self):
         self.kernel(self.RUNNING, module=False)
+        self.put("usr/lib/x86_64-linux-gnu/libnvidia-ml.so.620.70.10")
         self.put(nv.SECURE_BOOT_VAR.replace("/", os.sep))
         with open(os.path.join(self.root, nv.SECURE_BOOT_VAR), "wb") as f:
             f.write(b"\x06\x00\x00\x00\x01")
@@ -333,6 +361,26 @@ class DriverChecks(unittest.TestCase):
         self.put("boot/vmlinuz-%s" % self.RUNNING)
         self.put("lib/modules/%s/updates/dkms/nvidia.ko.zst" % self.RUNNING)
         self.assertTrue(nv.has_nvidia_module(self.root, self.RUNNING))
+
+
+class ChecksDue(unittest.TestCase):
+    def test_every_ten_minutes(self):
+        self.assertFalse(nv.checks_due(1000, 900, None, None, 5, 5))
+        self.assertTrue(nv.checks_due(1600, 1000, None, None, 5, 5))
+
+    def test_new_error(self):
+        self.assertTrue(nv.checks_due(1000, 990, "gone", None, 5, 5))
+
+    def test_package_change(self):
+        # Install driver without a restart: the checks must not wait
+        # ten minutes to see the new module.
+        self.assertTrue(nv.checks_due(1000, 990, None, None, 6, 5))
+
+    def test_stamp(self):
+        with tempfile.NamedTemporaryFile() as f:
+            self.assertEqual(nv.packages_stamp(f.name),
+                             os.stat(f.name).st_mtime_ns)
+        self.assertIsNone(nv.packages_stamp("/nonexistent/status"))
 
 
 class RunSmi(unittest.TestCase):
@@ -367,6 +415,53 @@ class RunSmi(unittest.TestCase):
         self.assertEqual(nv.run_smi(), (None, "No devices were found"))
         os.unlink(self.smi)
         self.assertEqual(nv.run_smi(), (None, "nvidia-smi is not installed"))
+
+
+    def test_samples_added_by_bus_id(self):
+        xml = os.path.join(FIXTURES, "rtx2000ada-idle-620.xml")
+        txt = os.path.join(FIXTURES, "rtx2000ada-samples-620.txt")
+        self.script('case "$2" in -x) cat "%s";; -d) cat "%s";; esac\n'
+                    % (xml, txt))
+        data, error = nv.run_smi()
+        self.assertIsNone(error)
+        self.assertEqual(data["gpus"][0]["recent"], {
+            "seconds": 14, "gpu": {"max": 14, "avg": 1},
+            "encoder": {"max": 21, "avg": 1},
+            "decoder": {"max": 35, "avg": 3}})
+
+    def test_reading_kept_without_samples(self):
+        xml = os.path.join(FIXTURES, "rtx2000ada-idle-620.xml")
+        self.script('[ "$2" = -x ] && cat "%s" || exit 2\n' % xml)
+        data, error = nv.run_smi()
+        self.assertIsNone(error)
+        self.assertEqual(data["gpus"][0]["recent"], {})
+        self.assertEqual(data["gpus"][0]["utilization"]["gpu"], 0)
+
+
+class Samples(unittest.TestCase):
+    def test_two_gpus_and_not_available(self):
+        text = ("GPU 00000000:01:00.0\n"
+                "    GPU Utilization Samples\n"
+                "        Duration : 13.98 sec\n"
+                "        Max : 40 %\n"
+                "        Avg : 12 %\n"
+                "    ENC Utilization Samples\n"
+                "        Duration : N/A\n"
+                "        Max : N/A\n"
+                "        Avg : N/A\n"
+                "    Processes : None\n"
+                "        Max : 99 %\n"
+                "GPU 00000000:02:00.0\n"
+                "    DEC Utilization Samples\n"
+                "        Max : 7 %\n"
+                "        Avg : 1 %\n")
+        self.assertEqual(nv.parse_samples(text), {
+            "00000000:01:00.0": {"seconds": 13.98,
+                                 "gpu": {"max": 40, "avg": 12}},
+            "00000000:02:00.0": {"decoder": {"max": 7, "avg": 1}}})
+
+    def test_not_a_report(self):
+        self.assertEqual(nv.parse_samples("No devices were found"), {})
 
 
 class Config(unittest.TestCase):
@@ -518,6 +613,13 @@ class NotifierRules(unittest.TestCase):
         n2 = self.notifier(state=n.state, boot="boot-2")
         n2.update(self.status(), check, [], 3)
         self.assertEqual(len(self.mails()), 1)
+
+    def test_no_mail_without_a_driver(self):
+        check = [{"id": "driver_installed", "state": "warning",
+                  "data": {"loaded": False}}]
+        n = self.notifier()
+        n.update(self.status(error="not_loaded"), check, [], 1)
+        self.assertEqual(self.mails(), [])
 
     def test_missing_kernel_once_ever(self):
         check = [{"id": "other_kernels", "state": "warning",

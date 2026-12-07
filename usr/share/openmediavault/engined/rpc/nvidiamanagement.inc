@@ -27,6 +27,7 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 {
 	const STATUS_FILE = "/run/nvidiamgmtd/status.json";
 	const STATUS_MAX_BYTES = 8388608;
+	const DRIVER_HELPER = "/usr/sbin/nvidiamgmt-driver";
 	const SETTINGS = ["enable", "interval", "tempmargin", "notifytemp",
 		"notifyxid", "notifydriver"];
 
@@ -46,10 +47,13 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 		$this->registerMethod("getProcesses");
 		$this->registerMethod("getHealth");
 		$this->registerMethod("getEvents");
+		$this->registerMethod("getDriver");
+		$this->registerMethod("installDriver");
+		$this->registerMethod("removeDriver");
 	}
 
 	/**
-	 * Notifications tab: the settings plus two read-only lines saying what
+	 * Notifications page: the settings plus two read-only lines saying what
 	 * the temperature warning means right now and whether mail is sent.
 	 */
 	public function getSettings($params, $context)
@@ -112,18 +116,21 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 		$num = function($value) {
 			return is_numeric($value) ? $value : null;
 		};
+		$busy = function($key) use ($gpu) {
+			return self::busy($gpu, $key)[0];
+		};
 		return [
-			"load" => $num($gpu['utilization']['gpu'] ?? null),
+			"load" => $busy("gpu"),
 			"memory" => $percent($mem['used'] ?? null, $mem['total'] ?? null),
 			"temperature" => $num($gpu['temperature']['gpu'] ?? null),
 			"power" => $percent($power['draw'] ?? null, $power['limit'] ?? null),
-			"encoder" => $num($gpu['utilization']['encoder'] ?? null),
-			"decoder" => $num($gpu['utilization']['decoder'] ?? null)
+			"encoder" => $busy("encoder"),
+			"decoder" => $busy("decoder")
 		];
 	}
 
 	/**
-	 * Overview tab and summary widget: one row per reading and GPU, drawn
+	 * Overview page and summary widget: one row per reading and GPU, drawn
 	 * as a bar: {gpu, reading, label, level (0-100), text, warn}. label is
 	 * a short name of the reading for the narrow widget, with the GPU in
 	 * front when there is more than one. warn is the level at which the
@@ -157,12 +164,11 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 					"text" => ($known && $text !== "") ? $text : $noReading,
 					"warn" => $warn];
 			};
-			$use = $gpu['utilization'] ?? [];
 			$mem = $gpu['memory'] ?? [];
 			$temp = $gpu['temperature'] ?? [];
 			$power = $gpu['power'] ?? [];
-			$add(gettext("Load"), $use['gpu'] ?? null,
-				self::unit($use['gpu'] ?? null, "%"));
+			[$level, $text] = self::busy($gpu, "gpu");
+			$add(gettext("Load"), $level, $text);
 			$add(gettext("Memory"),
 				self::percent($mem['used'] ?? null, $mem['total'] ?? null),
 				is_numeric($mem['total'] ?? null) ?
@@ -178,10 +184,10 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 					sprintf(gettext("%s of %s"), self::unit($power['draw'] ?? null, "W", 0),
 						self::unit($power['limit'], "W", 0)) :
 					self::unit($power['draw'] ?? null, "W", 0));
-			$add(gettext("Video encoder (NVENC)"), $use['encoder'] ?? null,
-				self::unit($use['encoder'] ?? null, "%"), 0, gettext("Encoder"));
-			$add(gettext("Video decoder (NVDEC)"), $use['decoder'] ?? null,
-				self::unit($use['decoder'] ?? null, "%"), 0, gettext("Decoder"));
+			[$level, $text] = self::busy($gpu, "encoder");
+			$add(gettext("Video encoder (NVENC)"), $level, $text, 0, gettext("Encoder"));
+			[$level, $text] = self::busy($gpu, "decoder");
+			$add(gettext("Video decoder (NVDEC)"), $level, $text, 0, gettext("Decoder"));
 			if (is_numeric($gpu['fan'] ?? null)) {
 				$add(gettext("Fan"), $gpu['fan'], self::unit($gpu['fan'], "%"));
 			}
@@ -221,7 +227,7 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 	}
 
 	/**
-	 * Status tab: rows {gpu, group, property, value} for every GPU.
+	 * Details page: rows {gpu, group, property, value} for every GPU.
 	 */
 	public function getDetails($params, $context)
 	{
@@ -372,7 +378,7 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 	}
 
 	/**
-	 * Programs tab and widget: rows {gpu, pid, program, container,
+	 * Programs page and widget: rows {gpu, pid, program, container,
 	 * project, memory}. Program and container names are untrusted text and
 	 * are only shown as plain text.
 	 */
@@ -436,7 +442,7 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 	}
 
 	/**
-	 * Health tab: rows {check, state, detail}; state is ok, warning, error
+	 * Health page: rows {check, state, detail}; state is ok, warning, error
 	 * or info.
 	 */
 	public function getHealth($params, $context)
@@ -446,7 +452,8 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 		$rows = [];
 		$problem = $this->problemText($status);
 		$rows[] = ["check" => gettext("Monitoring"),
-			"state" => $problem === "" ? "ok" : (empty($status) ? "warning" : "error"),
+			"state" => $problem === "" ? "ok" : ((empty($status) ||
+				!empty($this->check($status, "driver_installed"))) ? "warning" : "error"),
 			"detail" => $problem === "" ? sprintf(gettext("Reading every %d seconds."),
 				$status['interval'] ?? 0) : $problem];
 		foreach ($status['checks'] ?? [] as $check) {
@@ -488,6 +495,213 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 	}
 
 	/**
+	 * Driver page (a form): {rows, caninstall, canremove}. rows are
+	 * {item, state, detail} for its table; the two flags switch the
+	 * Install driver and Remove driver buttons on or off, with the same
+	 * rules installDriver and removeDriver check. Everything comes from
+	 * `nvidiamgmt-driver plan`, which only reads. The plugin makes no
+	 * judgement about the cards: it names them and links to NVIDIA's list,
+	 * and NVIDIA's own tool decides when the owner clicks Install.
+	 */
+	public function getDriver($params, $context)
+	{
+		$this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+		$plan = $this->driverPlan();
+		$rows = [];
+		$add = function ($item, $state, $detail) use (&$rows) {
+			$rows[] = ["item" => $item, "state" => $state, "detail" => $detail];
+		};
+		foreach ($plan['cards'] ?? [] as $i => $card) {
+			$add(sprintf(gettext("Card %d"), $i + 1), "info",
+				sprintf(gettext("%s, hardware ID %s"),
+					(string)($card['name'] ?? ""), (string)($card['id'] ?? "")));
+		}
+		$add(gettext("Supported cards"), "info",
+			gettext("GTX 16, RTX 20 and newer. To look up your card's hardware ID, click Supported cards below the table: it opens NVIDIA's list. NVIDIA's own tool checks the card when you click Install driver; if it is not supported, the plugin undoes its changes."));
+		$status = $this->readStatus();
+		$loaded = $this->check($status, "driver_loaded");
+		$version = (($loaded['state'] ?? "") === "ok") ?
+			(string)($loaded['data']['version'] ?? "") : "";
+		$record = $plan['record'] ?? [];
+		switch ($plan['state'] ?? "") {
+		case "ours":
+			$add(gettext("Driver"), "ok", $version !== "" ?
+				sprintf(gettext("Installed by this plugin, version %s is running. OMV's Update Management keeps it up to date; restart the NAS after a driver update."), $version) :
+				gettext("Installed by this plugin. Restart the NAS to start using it: user menu (top right) > Reboot."));
+			break;
+		case "ours_incomplete":
+			$add(gettext("Driver"), "warning",
+				gettext("An install by this plugin did not finish. Click Remove driver to clean up, then try again."));
+			break;
+		case "other":
+			$add(gettext("Driver"), "info", $version !== "" ?
+				sprintf(gettext("Version %s, installed another way (by hand, NVIDIA's installer or NVIDIA's package source). This plugin leaves it alone."), $version) :
+				gettext("Installed another way (by hand, NVIDIA's installer or NVIDIA's package source). This plugin leaves it alone."));
+			break;
+		default:
+			$add(gettext("Driver"), "info", empty($plan['loaded']) ?
+				gettext("Not installed.") :
+				gettext("Not installed. The removed driver stays in use until the NAS restarts: user menu (top right) > Reboot."));
+		}
+		// One row for each button: a greyed-out button does not say why.
+		$blocked = !empty($plan['blockers']);
+		switch ($plan['state'] ?? "") {
+		case "none":
+			$add(gettext("Install driver"), $blocked ? "error" : "ok", $blocked ?
+				gettext("Not possible yet: see the rows marked \"In the way\" below.") :
+				gettext("Ready. Click Install driver."));
+			$add(gettext("Remove driver"), "info",
+				gettext("Not available: no driver is installed."));
+			break;
+		case "ours":
+			$add(gettext("Install driver"), "info",
+				gettext("Not needed: this plugin installed the driver."));
+			$add(gettext("Remove driver"), "ok",
+				gettext("Available. Removes the driver and package source that this plugin installed."));
+			break;
+		case "ours_incomplete":
+			$add(gettext("Install driver"), "info",
+				gettext("Not available until you click Remove driver to clean up."));
+			$add(gettext("Remove driver"), "warning",
+				gettext("Click Remove driver to clean up the install that did not finish."));
+			break;
+		default:
+			$add(gettext("Install driver"), "info",
+				gettext("Not available: a driver is already installed another way."));
+			$add(gettext("Remove driver"), "info",
+				gettext("Not available: this plugin did not install the driver."));
+		}
+		foreach ($plan['kernels'] ?? [] as $kernel) {
+			$name = sprintf($kernel['running'] ? gettext("Kernel %s (running)") :
+				gettext("Kernel %s"), (string)($kernel['kernel'] ?? ""));
+			if (!empty($kernel['module'])) {
+				$add($name, "ok", gettext("The driver is built for this kernel."));
+			} else {
+				$add($name, "info", [
+					"installed" => gettext("No driver yet. The files to build it are installed."),
+					"available" => gettext("No driver yet. The files to build it will be installed with the driver."),
+					"missing" => gettext("No driver, and the files to build one are not available.")
+				][$kernel['headers'] ?? "missing"] ?? "");
+			}
+		}
+		foreach ($plan['blockers'] ?? [] as $blocker) {
+			if (in_array($blocker['id'] ?? "", ["installed", "other_driver"], TRUE)) {
+				continue;
+			}
+			$add(gettext("In the way"), "error", $this->driverText($blocker));
+		}
+		foreach ($plan['warnings'] ?? [] as $warning) {
+			$add(gettext("Note"), "warning", $this->driverText($warning));
+		}
+		$state = $plan['state'] ?? "";
+		return [
+			"rows" => $rows,
+			"caninstall" => $state === "none" && empty($plan['blockers']),
+			"canremove" => in_array($state, ["ours", "ours_incomplete"], TRUE)
+		];
+	}
+
+	/**
+	 * Install the driver as a background task (OMV's task dialog shows the
+	 * output). Refused before starting if anything is in the way.
+	 */
+	public function installDriver($params, $context)
+	{
+		$this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+		\OMV\System\Apt::assertNotLocked();
+		$plan = $this->driverPlan();
+		if (!empty($plan['blockers'])) {
+			throw new \OMV\Exception("%s", implode(" ", array_map(
+				function ($blocker) {
+					return $this->driverText($blocker);
+				}, $plan['blockers'])));
+		}
+		return $this->driverTask("install");
+	}
+
+	/**
+	 * Remove a driver this plugin installed, as a background task.
+	 */
+	public function removeDriver($params, $context)
+	{
+		$this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+		\OMV\System\Apt::assertNotLocked();
+		$plan = $this->driverPlan();
+		if (!in_array($plan['state'] ?? "", ["ours", "ours_incomplete"], TRUE)) {
+			throw new \OMV\Exception("%s", gettext("This plugin did not install the driver, so it does not remove it."));
+		}
+		return $this->driverTask("remove");
+	}
+
+	private function driverTask($action)
+	{
+		return $this->execBgProc(function ($bgStatusFilename, $bgOutputFilename) use ($action) {
+			$cmd = new \OMV\System\Process(array_map("escapeshellarg",
+				[self::DRIVER_HELPER, $action]));
+			$cmd->setRedirect2to1();
+			if (0 !== ($exitStatus = $this->exec($cmd, $output, $bgOutputFilename))) {
+				throw new \OMV\ExecException($cmd, $output, $exitStatus);
+			}
+			return $output;
+		});
+	}
+
+	/**
+	 * The helper's read-only plan as an array.
+	 */
+	private function driverPlan()
+	{
+		$cmd = new \OMV\System\Process(array_map("escapeshellarg",
+			[self::DRIVER_HELPER, "plan"]));
+		$cmd->setQuiet(TRUE);
+		$cmd->setRedirect2toFile("/dev/null");
+		$cmd->execute($output, $exitStatus);
+		$plan = json_decode(implode("\n", $output), TRUE);
+		if (!is_array($plan) || ($plan['version'] ?? 0) !== 1 ||
+				isset($plan['error'])) {
+			throw new \OMV\Exception(gettext("Could not check the driver: %s"),
+				is_array($plan) ? (string)($plan['error'] ?? "") :
+				gettext("no answer from the helper."));
+		}
+		return $plan;
+	}
+
+	/**
+	 * A blocker or warning from the plan, in words.
+	 */
+	private function driverText(array $item)
+	{
+		$data = $item['data'] ?? [];
+		switch ($item['id'] ?? "") {
+		case "other_driver":
+			return gettext("A driver is already installed another way. The plugin does not install over it.");
+		case "installed":
+			return gettext("The driver is already installed by this plugin.");
+		case "no_card":
+			return gettext("No NVIDIA card found.");
+		case "architecture":
+			return sprintf(gettext("Only for 64-bit PC systems (amd64); this NAS is %s."),
+				(string)($data['arch'] ?? "?"));
+		case "debian_release":
+			return gettext("Needs openmediavault 8 on Debian 13.");
+		case "secure_boot":
+			return gettext("Secure Boot is on. The driver would not load until its key is confirmed on the NAS's own screen and keyboard. Turn Secure Boot off in the firmware settings, or install the driver by hand.");
+		case "space":
+			return sprintf(gettext("Not enough free space on the system disk: %d MB free, %d MB needed."),
+				(int)($data['free_mb'] ?? 0), (int)($data['needed_mb'] ?? 0));
+		case "unapplied_changes":
+			return gettext("openmediavault has changes that are not applied yet. Apply or undo them first.");
+		case "headers_running":
+			return sprintf(gettext("The files to build the driver for the running kernel are not available (package %s). For the Proxmox kernel, its package source must be on."),
+				(string)($data['package'] ?? "?"));
+		case "headers_other":
+			return sprintf(gettext("Kernel %s: the files to build the driver are not available, so the GPU will not work if the NAS starts with that kernel. Consider removing that kernel."),
+				(string)($data['kernel'] ?? "?"));
+		}
+		return (string)($item['id'] ?? "");
+	}
+
+	/**
 	 * The daemon's status, or [] if it is missing, unreadable or older
 	 * than three readings (then the daemon is not running).
 	 */
@@ -517,11 +731,13 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 			$db = \OMV\Config\Database::getInstance();
 			return $db->get("conf.service.nvidiamanagement")->get("enable") ?
 				gettext("Monitoring is not running. Click Apply if a change is pending, or check the service on Diagnostics > Services.") :
-				gettext("Monitoring is off. Turn it on in the Notifications tab.");
+				gettext("Monitoring is off. Turn it on at System > NVIDIA GPU > Notifications.");
 		}
 		switch ($status['error'] ?? NULL) {
 		case "not_loaded":
-			return gettext("The NVIDIA driver is not loaded. See the Health tab.");
+			return empty($this->check($status, "driver_installed")) ?
+				gettext("The NVIDIA driver is not loaded. See System > NVIDIA GPU > Health.") :
+				gettext("No NVIDIA driver is installed. See System > NVIDIA GPU > Driver.");
 		case "smi_failed":
 			return sprintf(gettext("The GPU does not answer: %s"),
 				$status['error_text'] ?? "");
@@ -546,6 +762,12 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 			TRUE) ? $check['state'] : "info";
 		$ok = $state === "ok";
 		switch ($check['id'] ?? "") {
+		case "driver_installed":
+			$name = gettext("NVIDIA driver");
+			$detail = empty($data['loaded']) ?
+				gettext("Not installed. To install it, go to System > NVIDIA GPU > Driver.") :
+				gettext("Removed. It stays in use until the NAS restarts: user menu (top right) > Reboot.");
+			break;
 		case "driver_loaded":
 			$name = gettext("NVIDIA driver");
 			$detail = $ok ? sprintf(gettext("Loaded, version %s."), $data['version'] ?? "?") :
@@ -590,7 +812,7 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 		case "conflicts":
 			$name = gettext("Conflicting drivers");
 			$detail = $ok ? gettext("None loaded.") :
-				sprintf(gettext("%s is loaded alongside the NVIDIA driver. NVIDIA recommends blocking it (a blacklist file in /etc/modprobe.d)."),
+				sprintf(gettext("Also loaded: %s. These older drivers for NVIDIA cards can get in the way of NVIDIA's driver. NVIDIA recommends blocking them (a blacklist file in /etc/modprobe.d)."),
 					implode(", ", $data['modules'] ?? []));
 			break;
 		case "persistence":
@@ -685,6 +907,25 @@ class OMVRpcServiceNvidiaManagement extends \OMV\Rpc\ServiceAbstract
 			}
 		}
 		return $names;
+	}
+
+	/**
+	 * How busy the GPU, encoder or decoder ($key) is, as [level, text]:
+	 * the peak over the driver's recent samples (about the last 14
+	 * seconds) when the daemon has them, else the single reading. A single
+	 * reading misses work done in short bursts, such as Plex transcoding a
+	 * few seconds ahead and then waiting.
+	 */
+	private static function busy(array $gpu, $key)
+	{
+		$max = $gpu['recent'][$key]['max'] ?? null;
+		$avg = $gpu['recent'][$key]['avg'] ?? null;
+		if (is_numeric($max) && is_numeric($avg)) {
+			return [$max, sprintf(gettext("Peak %s, average %s"),
+				self::unit($max, "%"), self::unit($avg, "%"))];
+		}
+		$now = $gpu['utilization'][$key] ?? null;
+		return [is_numeric($now) ? $now : null, self::unit($now, "%")];
 	}
 
 	private static function unit($value, $unit, $decimals = null)
