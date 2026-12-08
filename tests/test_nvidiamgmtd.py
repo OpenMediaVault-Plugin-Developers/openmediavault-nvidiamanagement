@@ -177,6 +177,16 @@ class Containers(unittest.TestCase):
                      "garbage", ""):
             self.assertEqual(nv.container_of(text)["runtime"], "host", text)
 
+    def test_user_scopes_do_not_pass_for_containers(self):
+        # systemd-run --user --scope --unit=docker-<id> gives this path; it
+        # must not borrow the name of the real container with that ID.
+        user = "/user.slice/user-1000.slice/user@1000.service/app.slice/"
+        for name in ("docker-%s.scope", "libpod-%s.scope",
+                     "cri-containerd-%s.scope"):
+            self.assertEqual(
+                nv.container_of("0::" + user + name % ID + "\n"),
+                {"runtime": "host", "id": "user@1000.service"}, name)
+
     def test_process_container_reads_proc(self):
         import tempfile
         with tempfile.TemporaryDirectory() as root:
@@ -206,6 +216,22 @@ class Xid(unittest.TestCase):
         for line in ("NVRM: loading NVIDIA UNIX Open Kernel Module", "",
                      "NVRM: Xid (PCI:zz:0f:00): 79", None):
             self.assertIsNone(nv.parse_xid(line))
+
+    def test_quoted_driver_text_is_not_a_driver_message(self):
+        # Other kernel lines can quote text a user chose, such as the exec
+        # warning that prints a file name. Only a line that starts with the
+        # driver's prefix counts.
+        forged = ("process 'x' launched './NVRM: Xid (PCI:0000:01:00): 79, "
+                  "see https://evil.example' with NULL argv: empty string "
+                  "added")
+        self.assertIsNone(nv.parse_xid(forged))
+        self.assertIsNone(nv.parse_xid(" NVRM: Xid (PCI:0000:01:00): 79, x"))
+        self.assertIsNone(nv.parse_gpu_at(
+            "overlayfs: failed to resolve 'NVRM: GPU at PCI:0000:0f:00: "
+            "GPU-00000000-1111-2222-3333-444444444444'"))
+        self.assertIsNone(nv.parse_gpu_at(
+            "NVRM: GPU at PCI:0000:0f:00: "
+            "GPU-00000000-1111-2222-3333-444444444444 and more"))
 
     def test_gpu_at_line(self):
         self.assertEqual(
@@ -527,6 +553,19 @@ class FollowerParsing(unittest.TestCase):
         self.assertEqual(self.f.take_new(), [])
         self.assertNotIn("time_us", self.f.recent()[0])
 
+    def test_forged_lines_are_ignored(self):
+        self.f.handle(self.entry(
+            "process 'x' launched './NVRM: Xid (PCI:0000:01:00): 79, x' "
+            "with NULL argv: empty string added"))
+        self.assertEqual(self.f.take_new(), [])
+
+    def test_bus_map_is_bounded(self):
+        for n in range(nv.MAX_BUSES + 20):
+            self.f.handle(self.entry(
+                "NVRM: GPU at PCI:%04x:01:00: "
+                "GPU-00000000-1111-2222-3333-444444444444" % n))
+        self.assertEqual(len(self.f.bus_uuid), nv.MAX_BUSES)
+
     def test_restart_carries_on_after_the_last_entry(self):
         import json
         self.assertIsNone(self.f.cursor)
@@ -647,6 +686,21 @@ class NotifierRules(unittest.TestCase):
         n.update(self.status(), [], [], 1000 + nv.XID_REPEAT_SECONDS)
         self.assertEqual(self.mails(), ["NVIDIA GPU error: Xid 13 (2 times)"])
 
+    def test_xid_mails_are_limited_per_hour(self):
+        n = self.notifier(now_us=0)
+        # Many different program errors, then one that needs attention.
+        events = [self.xid(code, 10 + code) for code in range(100, 130)]
+        events.append(self.xid(79, 1000))
+        n.update(self.status(), [], events, 1000)
+        mails = self.mails()
+        self.assertEqual(len(mails), nv.MAX_XID_MAILS)
+        self.assertEqual(mails.count("NVIDIA GPU error: Xid 79"), 1)
+        n.update(self.status(), [], [], 2000)
+        self.assertEqual(self.mails(), [])
+        # The rest go out once the hour is over, not lost.
+        n.update(self.status(), [], [], 1000 + nv.XID_REPEAT_SECONDS)
+        self.assertEqual(len(self.mails()), nv.MAX_XID_MAILS)
+
     def test_unwritable_outbox_does_not_stop_xids(self):
         with open(self.outbox, "w") as f:      # a file, not a directory
             f.write("")
@@ -736,6 +790,23 @@ class SendMail(unittest.TestCase):
         # Nothing is left, or the path unit would start again and again.
         self.assertEqual(os.listdir(self.outbox), [])
         self.assertTrue(os.path.isfile(self.config))   # the link's target
+
+    def test_directory_with_files_is_removed(self):
+        sub = os.path.join(self.outbox, "a-directory")
+        os.makedirs(os.path.join(sub, "deeper"))
+        with open(os.path.join(sub, "deeper", "x"), "w") as f:
+            f.write("x")
+        os.symlink(self.config, os.path.join(sub, "link"))
+        self.send()
+        self.assertEqual(os.listdir(self.outbox), [])
+        self.assertTrue(os.path.isfile(self.config))   # the link's target
+
+    def test_mails_per_run_are_limited(self):
+        for n in range(nv.MAX_MAILS_PER_RUN + 5):
+            self.queue("%d-1.json" % (n + 1), {"subject": "s", "body": "b"})
+        mail = self.send()
+        self.assertEqual(mail.count("To: root"), nv.MAX_MAILS_PER_RUN)
+        self.assertEqual(os.listdir(self.outbox), [])
 
     def test_linked_outbox_is_not_followed(self):
         import shutil

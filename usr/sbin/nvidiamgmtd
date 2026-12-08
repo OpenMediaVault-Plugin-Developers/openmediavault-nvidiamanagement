@@ -39,6 +39,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -66,9 +67,14 @@ CHECK_SECONDS = 600
 DPKG_STATUS = "/var/lib/dpkg/status"
 MAX_XIDS = 50
 XID_REPEAT_SECONDS = 3600
+# At most this many Xid mails per XID_REPEAT_SECONDS, all codes together;
+# the rest wait and are counted.
+MAX_XID_MAILS = 10
 COOL_SECONDS = 300
 FALLBACK_HOT = 85
 MAX_MAIL_FILE = 65536
+# Mails one run of `send-mail` sends at most; the daemon queues a few.
+MAX_MAILS_PER_RUN = 20
 DEFAULTS = {"interval": 10, "tempmargin": 5, "notify": False,
             "notifytemp": True, "notifyxid": True, "notifydriver": True}
 SMI_TIMEOUT = 10
@@ -262,14 +268,20 @@ def parse_smi(xml_text):
 
 # Container runtimes by their cgroup path. Only the runtime and the hex
 # ID are kept; the web UI turns IDs into names. Order matters: the first
-# match wins.
+# match wins. Every pattern is anchored at a slice only root can create: a
+# user can name a scope of their own docker-<id>.scope under /user.slice,
+# which must not pass for that container.
 _CONTAINER_PATTERNS = [
     # Docker, systemd cgroup driver: /system.slice/docker-<id>.scope
-    ("docker", re.compile(r"/docker-([0-9a-f]{64})\.scope(?:/|$)")),
+    ("docker", re.compile(r"^/system\.slice/docker-([0-9a-f]{64})\.scope"
+                          r"(?:/|$)")),
     # Podman (root): /machine.slice/libpod-<id>.scope[/container]
-    ("podman", re.compile(r"/libpod-([0-9a-f]{64})\.scope(?:/|$)")),
-    # containerd under Kubernetes (k3s): .../cri-containerd-<id>.scope
-    ("kubernetes", re.compile(r"/cri-containerd-([0-9a-f]{64})\.scope(?:/|$)")),
+    ("podman", re.compile(r"^/machine\.slice/libpod-([0-9a-f]{64})\.scope"
+                          r"(?:/|$)")),
+    # containerd under Kubernetes (k3s):
+    # /kubepods.slice/.../cri-containerd-<id>.scope
+    ("kubernetes", re.compile(r"^/kubepods\.slice/(?:[^/]+/)*"
+                              r"cri-containerd-([0-9a-f]{64})\.scope(?:/|$)")),
     # Kubernetes, cgroupfs driver: /kubepods/<qos>/pod<uid>/<id>
     ("kubernetes", re.compile(r"^/kubepods/(?:[a-z]+/)?pod[0-9a-f_-]+/"
                               r"([0-9a-f]{64})(?:/|$)")),
@@ -346,9 +358,14 @@ XID_INFO = {
 XID_UNKNOWN = ("attention", "GPU error; see NVIDIA's Xid catalogue for this number.")
 
 _BUS = r"(?:PCI:)?([0-9A-Fa-f]{4,8}):([0-9A-Fa-f]{2}):([0-9A-Fa-f]{2})(?:\.[0-7])?"
-_XID = re.compile(r"NVRM: Xid \(" + _BUS + r"\): (\d{1,4})(?:, (.*))?$")
-_GPU_AT = re.compile(r"NVRM: GPU at " + _BUS + r": (GPU-[0-9a-f]{8}-[0-9a-f]{4}"
-                     r"-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+# Anchored at the start of the kernel message: other kernel lines can quote
+# text a user chose (a file name in an exec warning, a mount option), and
+# that text must not count as a driver message.
+_XID = re.compile(r"^NVRM: Xid \(" + _BUS + r"\): (\d{1,4})(?:, (.*))?$")
+_GPU_AT = re.compile(r"^NVRM: GPU at " + _BUS + r": (GPU-[0-9a-f]{8}-[0-9a-f]{4}"
+                     r"-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*$")
+# A host has a handful of GPUs; the bus-to-UUID map never needs more.
+MAX_BUSES = 64
 
 
 def bus_key(bus_id):
@@ -362,7 +379,7 @@ def bus_key(bus_id):
 
 def parse_xid(message):
     """{"bus", "xid", "text"} for an `NVRM: Xid` kernel log line, else None."""
-    match = _XID.search(message or "")
+    match = _XID.match(message or "")
     if not match:
         return None
     domain, bus, device, xid, text = match.groups()
@@ -374,7 +391,7 @@ def parse_xid(message):
 def parse_gpu_at(message):
     """(bus key, uuid) for the `NVRM: GPU at PCI:...: GPU-<uuid>` line the
     driver logs before a GPU's first Xid, else None."""
-    match = _GPU_AT.search(message or "")
+    match = _GPU_AT.match(message or "")
     if not match:
         return None
     domain, bus, device, uuid = match.groups()
@@ -778,11 +795,12 @@ class XidFollower(threading.Thread):
         if isinstance(message, list):   # not valid UTF-8
             message = bytes(b & 0xff for b in message[:4096]
                             if isinstance(b, int)).decode("utf-8", "replace")
-        if not isinstance(message, str) or "NVRM" not in message:
+        if not isinstance(message, str) or not message.startswith("NVRM: "):
             return
         gpu_at = parse_gpu_at(message)
         if gpu_at:
-            self.bus_uuid[gpu_at[0]] = gpu_at[1]
+            if gpu_at[0] in self.bus_uuid or len(self.bus_uuid) < MAX_BUSES:
+                self.bus_uuid[gpu_at[0]] = gpu_at[1]
             return
         xid = parse_xid(message)
         if not xid:
@@ -873,6 +891,7 @@ class Notifier:
         state.setdefault("cool_since", {})
         state.setdefault("xid_last_sent", {})
         state.setdefault("xid_pending", {})
+        state.setdefault("xid_mail_times", [])
         state.setdefault("kernels_warned", [])
         state.setdefault("xid_seen_until_us", now_us)
         self.state = state
@@ -994,9 +1013,23 @@ class Notifier:
             code = str(event["xid"])
             pending[code] = pending.get(code, 0) + 1
             latest[code] = event
-        for code in list(pending):
+        sent = [t for t in self.state["xid_mail_times"]
+                if isinstance(t, (int, float)) and
+                now - t < XID_REPEAT_SECONDS]
+        # If the hourly limit is near: known errors that need attention
+        # first, then unknown numbers, then the rest.
+        def rank(code):
+            known = XID_INFO.get(int(code))
+            if known is None:
+                return 1
+            return 0 if known[0] == "attention" else 2
+
+        for code in sorted(pending, key=rank):
             if code in last and now - last[code] < XID_REPEAT_SECONDS:
                 continue
+            if len(sent) >= MAX_XID_MAILS:
+                break
+            sent.append(now)
             count = pending.pop(code)
             last[code] = now
             event = latest.get(code)
@@ -1009,6 +1042,7 @@ class Notifier:
                     meaning, "This is usually a problem in the program, not "
                     "the card.\n" if severity == "program" else "",
                     "Last message: %s\n" % event["text"] if event else ""))
+        self.state["xid_mail_times"] = sent
 
 
 def load_state(path=STATE_FILE):
@@ -1095,20 +1129,31 @@ def send_mail(outbox=OUTBOX_DIR, config_path=CONFIG_FILE, sendmail=SENDMAIL):
 
 
 def _remove(name, dfd):
-    """Remove an outbox entry; an empty directory too (unlink fails on
-    one with EISDIR on Linux, EPERM elsewhere)."""
+    """Remove an outbox entry, a directory too, with what is in it (unlink
+    fails on one with EISDIR on Linux, EPERM elsewhere). A directory left
+    behind would keep the outbox non-empty, and the path unit would start
+    again and again until systemd gives up on it."""
     try:
         os.unlink(name, dir_fd=dfd)
     except OSError:
         try:
-            os.rmdir(name, dir_fd=dfd)
+            if stat.S_ISDIR(os.lstat(name, dir_fd=dfd).st_mode):
+                # Works relative to open directories, never follows links.
+                shutil.rmtree(name, dir_fd=dfd, ignore_errors=True)
         except OSError:
             pass
 
 
 def _send_queued(dfd, config, sendmail):
     host = clean_text(socket.gethostname(), 64)
+    sent = dropped = 0
     for name in sorted(os.listdir(dfd)):
+        if sent >= MAX_MAILS_PER_RUN:
+            # The daemon never queues this many at once; whatever did is
+            # not worth a mailbox full. Removed, so the unit stops.
+            _remove(name, dfd)
+            dropped += 1
+            continue
         # Everything is removed, sent or not, so the path unit that
         # watches for a non-empty outbox does not start again and again.
         if not re.fullmatch(r"\d{1,20}-\d{1,9}\.json", name):
@@ -1138,12 +1183,16 @@ def _send_queued(dfd, config, sendmail):
         mail["To"] = "root"
         mail["Subject"] = "[%s] %s" % (host, subject)
         mail.set_content(body + "\n\n-- \nopenmediavault-nvidiamanagement\n")
+        sent += 1
         try:
             subprocess.run([sendmail, "-i", "--", "root"],
                            input=mail.as_bytes(), capture_output=True,
                            timeout=60, check=True)
         except (OSError, subprocess.SubprocessError) as e:
             log.warning("Cannot send a notification: %s", e)
+    if dropped:
+        log.warning("Dropped %d queued notifications over the limit of %d",
+                    dropped, MAX_MAILS_PER_RUN)
     return 0
 
 

@@ -106,13 +106,15 @@ For each process `nvidia-smi` reports, the daemon reads `/proc/<pid>/cgroup` (wo
 
 | Runtime | cgroup v2 path (systemd driver) | Pattern |
 |-|-|-|
-| Docker | `/system.slice/docker-<64 hex>.scope` | `docker-([0-9a-f]{64})\.scope` |
-| Podman (root) | `/machine.slice/libpod-<64 hex>.scope` | `libpod-([0-9a-f]{64})\.scope` |
-| containerd / k3s | `/kubepods.slice/.../cri-containerd-<64 hex>.scope` | `cri-containerd-([0-9a-f]{64})\.scope` |
+| Docker | `/system.slice/docker-<64 hex>.scope` | `^/system\.slice/docker-([0-9a-f]{64})\.scope` |
+| Podman (root) | `/machine.slice/libpod-<64 hex>.scope` | `^/machine\.slice/libpod-([0-9a-f]{64})\.scope` |
+| containerd / k3s | `/kubepods.slice/.../cri-containerd-<64 hex>.scope` | `^/kubepods\.slice/.../cri-containerd-([0-9a-f]{64})\.scope` |
 | Docker, cgroupfs driver | `/docker/<64 hex>` | `/docker/([0-9a-f]{64})$` |
 | none | anything else | shown as "Host" with the systemd unit if it is a `.service` |
 
-The daemon stores only the runtime and the hex ID. The RPC (root) turns IDs into names with one `docker ps -a --no-trunc --format '{{json .}}'` (and `podman ps` if installed) per request, cached for 30 s; no ID from the page ever reaches a command. Compose project and service come from the container labels `com.docker.compose.project` and `com.docker.compose.service`. Kubernetes pods: shown as "Kubernetes pod <short id>" in phase 1; names via `crictl` when openmediavault-k8s support arrives (phase 3).
+The daemon stores only the runtime and the hex ID. The RPC (root) turns IDs into names with one `docker inspect --type container` of just those IDs (and `podman inspect` if installed) per request, printed as one JSON array per container (`[{{json .Id}},{{json .Name}},{{json .Config.Labels}}]`): a label can hold a newline, so plain text could fake a line for another container. It keeps only the IDs it asked for, and the first answer for each. Only IDs that match `^[0-9a-f]{64}$` reach the command, each through `escapeshellarg()`; no ID from the page ever reaches a command. Compose project and service come from the container labels `com.docker.compose.project` and `com.docker.compose.service`. Kubernetes pods: shown as "Kubernetes pod <short id>" in phase 1; names via `crictl` when openmediavault-k8s support arrives (phase 3).
+
+Every pattern is anchored at a slice that only root can create. A local user can name a scope of their own `docker-<id>.scope` (`systemd-run --user --scope --unit=...`), and it lands under `/user.slice`; that process is shown as "Host" with its user service, not as the container whose ID it borrowed. Rootless Podman containers are shown the same way, since root's `podman` cannot name them anyway.
 
 A process that exits between the `nvidia-smi` call and the `/proc` read is shown as "ended".
 
@@ -136,7 +138,7 @@ Same mechanism as openmediavault-qnap: the engine module registers an event in S
 | Event | When | Repeat |
 |-|-|-|
 | High temperature | within a margin (default 5 °C) of the card's own temperature limit: newer drivers report the margin to T.Limit directly (`gpu_temp_tlimit`, 53 °C at idle on the test card); older drivers report an absolute slowdown temperature, so the warning is that minus the margin; otherwise a fixed 85 °C | once, then again only after it has been back below for 5 min |
-| Xid error | any Xid in the kernel log; the mail says how serious it is, from NVIDIA's Xid catalogue: 13, 31 and 43 are usually a program's own fault; 48, 62, 63, 64, 79, 92, 95, 119, 120, 140, 143 mean the card needs a reset, a reboot or attention (119 and 120 are GSP errors, relevant with the open kernel modules) | first per code immediately, then at most one mail per code per hour with a count |
+| Xid error | any Xid in the kernel log; the mail says how serious it is, from NVIDIA's Xid catalogue: 13, 31 and 43 are usually a program's own fault; 48, 62, 63, 64, 79, 92, 95, 119, 120, 140, 143 mean the card needs a reset, a reboot or attention (119 and 120 are GSP errors, relevant with the open kernel modules) | first per code immediately, then at most one mail per code per hour with a count; at most 10 Xid mails an hour in total (known serious errors first), the rest wait and are counted |
 | GPU lost | `nvidia-smi` fails while the module is loaded, or the GPU falls off the bus (Xid 79) | once until it recovers |
 | Driver not built for the running kernel | module missing for `uname -r` | once per boot |
 | Driver not built for an installed kernel | an installed kernel without `nvidia.ko` | once per kernel version, as a warning before the reboot |
@@ -246,7 +248,7 @@ Dashboard widgets (all `permissions.role: [admin]`, IDs new UUIDs that do not cl
 - **GPU load**, **GPU memory**, **GPU temperature** (gauges): from `getGauges`, first GPU; label "No reading" when null, like the qnap gauges. Scale 0 to 100 (a widget's scale is fixed in its YAML, so it cannot follow the card's limit).
 - **NVIDIA GPU programs** (datatable): from `getProcesses`, showing the program file name only (`file`), because the card is narrow.
 
-Untrusted text (process and container names) is shown only in plain `prop` columns, never inside a `cellTemplateConfig` template. The bar texts are built by the RPC from numbers only.
+Untrusted text (process, container and project names, kernel messages) is shown only in columns with `cellTemplateName: text`, never inside a `cellTemplateConfig` template. A column without a cell template is not plain text on OMV 8: the grid's default cell binds the value as HTML through Angular's sanitizer, which removes scripts but keeps links and images (read in OMV 8.8's workbench bundle). So every column names a cell template, and `tests/test_workbench.py` checks it. The bar texts are built by the RPC from numbers only.
 
 ## 8. Phase 3: containers, and living with openmediavault-compose
 
@@ -334,7 +336,7 @@ DKMS signs the module with its own key (`/var/lib/dkms/mok.key`), but that key m
 ### How it is built
 
 - RPC methods (section 6): `getDriver` (read-only: the cards with name and hardware ID, what is installed and where from, anything in the way, in words), `installDriver` and `removeDriver` (background tasks). None takes a parameter: packages, URL, checksum and file contents come from the plugin's code and the detected hardware, never from the browser.
-- The work is done by a root helper, `/usr/sbin/nvidiamgmt-driver plan|install|remove`, started by engined with fixed arguments (each one through `escapeshellarg()`), so it can be unit-tested without OMV. It takes a lock, refuses to run twice, downloads only into a directory it creates with `mktemp -d` under `/var/cache/openmediavault-nvidiamanagement/` (0700 root, removed afterwards), and writes its record to `/var/lib/openmediavault-nvidiamanagement/` (0700 root) only after a successful install.
+- The work is done by a root helper, `/usr/sbin/nvidiamgmt-driver plan|install|remove`, started by engined with fixed arguments (each one through `escapeshellarg()`), so it can be unit-tested without OMV. It takes a lock, refuses to run twice, downloads only under `/var/cache/openmediavault-nvidiamanagement/` (0711 root): apt's downloader runs as the `_apt` user, so it gets a `mktemp -d` directory of its own; root then reads the file once (no links, regular files only), checks the SHA-256 of those bytes, and writes them into a second `mktemp -d` directory (0700 root), and `dpkg -i` installs only that copy, so nothing running as `_apt` can change what root installs. Both directories are removed afterwards, and writes its record to `/var/lib/openmediavault-nvidiamanagement/` (0700 root) only after a successful install.
 - The monitoring daemon stays as it is: unprivileged, never changes anything.
 
 ### Limits to say plainly
@@ -373,8 +375,8 @@ From day one, per the owner's standard:
 - The daemon runs unprivileged with systemd hardening; the only root code paths are engined (RPC) and salt.
 - File modes: `/etc/nvidiamgmtd/nvidiamgmtd.json` 0644 root (no secrets in it); `/run/nvidiamgmtd/` 0700 and `status.json` 0600, owned by the daemon's dynamic user (it holds process names and PIDs); phase 3 CDI spec 0644 root.
 - No `/tmp`: atomic writes inside the daemon's own runtime directory; engined background tasks use OMV's own `execBgProc` files.
-- Untrusted strings (process names, container names, kernel log text) are length-limited, stripped of control characters, and shown only as plain text.
-- Kernel log lines are matched with an anchored regex on the `NVRM: Xid` prefix; nothing from them is executed or used as a path.
+- Untrusted strings (process names, container names, kernel log text) are length-limited, stripped of control characters, and shown only as plain text: in `text` cells, never in a column without a cell template (section 7).
+- Kernel log lines are matched with a regex anchored at the start of the message (`NVRM: Xid`, `NVRM: GPU at`), because other kernel lines can quote text a user chose (a file name, a mount option); nothing from them is executed or used as a path. The bus-to-UUID map is capped.
 - PHP linted with `php -l` on the test NAS for every file; Python with `python3 -m py_compile` and the unit tests.
 
 ## 12. Things to verify before promising them
